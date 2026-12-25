@@ -3,6 +3,7 @@ mod cache;
 mod runner;
 mod sandbox;
 mod types;
+mod zygote;
 
 use api::{
     about, batch_create, batch_show, create_submission, get_language, get_submission,
@@ -18,6 +19,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
+use zygote::GccZygotePool;
 
 fn env_parse<T: std::str::FromStr>(key: &str, default: T) -> T {
     env::var(key)
@@ -66,6 +68,7 @@ fn main() {
 
         let use_mold = PathBuf::from("/usr/bin/mold").is_file()
             && env_parse::<u8>("USE_MOLD", 1) != 0;
+        let use_zygote = env_parse::<u8>("USE_GCC_ZYGOTE", 1) != 0;
 
         // Run PCH verification, direct toolchain probe, and pre-mounted box setup in parallel.
         let (pch, direct_cpp, box_pool) = std::thread::scope(|s| {
@@ -85,6 +88,14 @@ fn main() {
             )
         });
 
+        let zygote = if use_zygote {
+            direct_cpp
+                .as_ref()
+                .and_then(|tc| GccZygotePool::new(Arc::clone(tc), pch_dir.clone()))
+        } else {
+            None
+        };
+
         let cache = CompilationCache::new(cache_dir, max_cache_mb * 1024 * 1024)
             .expect("init compilation cache");
 
@@ -102,11 +113,13 @@ fn main() {
             use_mold,
         };
 
+        let zygote_ready = zygote.is_some();
         let runner = Runner::new(
             box_pool,
             cache,
             pch,
             direct_cpp,
+            zygote,
             runner_config,
             compile_concurrency,
             run_concurrency,
@@ -160,7 +173,7 @@ fn main() {
             .expect("bind tcp listener");
 
         eprintln!(
-            "[gator-judge0-rs] ready on {} in {} ms (cpus={} threads={} pool={} compile_conc={} run_conc={} mold={})",
+            "[gator-judge0-rs] ready on {} in {} ms (cpus={} threads={} pool={} compile_conc={} run_conc={} mold={} zygote={})",
             addr,
             boot_start.elapsed().as_millis(),
             cpus,
@@ -168,7 +181,8 @@ fn main() {
             pool_size,
             compile_concurrency,
             run_concurrency,
-            use_mold
+            use_mold,
+            zygote_ready
         );
 
         axum::serve(listener, app)

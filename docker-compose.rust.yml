@@ -16,11 +16,12 @@ services:
       PORT: "2358"
       MALLOC_ARENA_MAX: "2"
       COMPILATION_CACHE_DIR: /var/local/lib/isolate/.cache
-      MAX_CACHE_MB: "8"
+      MAX_CACHE_MB: "64"
       ISOLATE_POOL_SIZE: "48"
       MAX_QUEUE_SIZE: "500"
-      MAX_STORED_SUBMISSIONS: "256"
+      MAX_STORED_SUBMISSIONS: "1024"
       USE_MOLD: "1"
+      USE_GCC_ZYGOTE: "1"
     privileged: true
     restart: unless-stopped
     healthcheck:

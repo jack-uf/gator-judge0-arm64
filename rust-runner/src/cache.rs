@@ -141,6 +141,56 @@ impl PchSet {
     }
 }
 
+/// Select `(std_id, pch_id, use_gator_stl)` for the persistent GCC 13 `cc1plus` fork-zygote.
+/// Only returns `Some(...)` when `opts` contains purely standard `-O0` / `-std=*` flags
+/// and every header in the chosen PCH bundle is explicitly `#include`d in `source_code`.
+pub fn select_gcc_zygote_plan(opts: &[String], source_code: &[u8]) -> Option<(u8, u8, bool)> {
+    let mut std_id: u8 = 0; // 0 = gnu++17, 1 = c++17, 2 = c++20
+    for opt in opts {
+        match opt.as_str() {
+            "-O0" | "-pipe" | "-g0" | "-fno-ident" => {}
+            "-std=gnu++17" | "-std=gnu++1z" => std_id = 0,
+            "-std=c++17" | "-std=c++1z" => std_id = 1,
+            "-std=c++20" | "-std=c++2a" => std_id = 2,
+            _ => return None,
+        }
+    }
+
+    let includes = leading_system_includes(source_code)?;
+    let has_all = |req: &[&str]| req.iter().all(|h| includes.iter().any(|x| x == h));
+
+    if std_id == 2 {
+        return if has_all(&["iostream"]) {
+            Some((std_id, 1, false))
+        } else {
+            None
+        };
+    }
+
+    if has_all(&["iostream", "vector", "string", "algorithm", "numeric", "map"]) {
+        return Some((std_id, 6, true)); // stl_full.hpp.gch
+    }
+    if has_all(&[
+        "iostream", "vector", "string", "sstream", "algorithm", "deque", "cstdio", "cstdlib",
+        "cstring",
+    ]) {
+        return Some((std_id, 5, true)); // gator_full.hpp.gch
+    }
+    if has_all(&["iostream", "vector", "string", "sstream", "algorithm", "deque"]) {
+        return Some((std_id, 4, true)); // stl_gator.hpp.gch
+    }
+    if has_all(&["iostream", "vector", "string"]) {
+        return Some((std_id, 3, true)); // stl_basic.hpp.gch
+    }
+    if has_all(&["iostream", "cstdio", "cstdlib", "cstring"]) {
+        return Some((std_id, 2, false)); // gator_c.hpp.gch
+    }
+    if has_all(&["iostream"]) {
+        return Some((std_id, 1, false)); // gator_ios.hpp.gch
+    }
+    None
+}
+
 fn leading_system_includes(source: &[u8]) -> Option<Vec<String>> {
     let text = std::str::from_utf8(source).ok()?;
     let mut includes = Vec::new();

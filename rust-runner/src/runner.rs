@@ -1,11 +1,13 @@
 use crate::cache::{
-    toolchain_fingerprint, CacheEntry, CompilationCache, LookupResult, PchSelection, PchSet,
+    select_gcc_zygote_plan, toolchain_fingerprint, CacheEntry, CompilationCache, LookupResult,
+    PchSelection, PchSet,
 };
 use crate::sandbox::{
     compile_cpp_direct_sandboxed, run_command_sandboxed, stage_cached_binary, DirectCppToolchain,
     DirectPchArg, FastBoxPool, FastSandboxBox, SandboxLimits, SandboxResult,
 };
 use crate::types::{DecodedTestCase, Status, SubmissionJob, SubmissionRecord};
+use crate::zygote::{GccZygoteKey, GccZygotePool};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -94,6 +96,7 @@ pub struct Runner {
     pub cache: Arc<CompilationCache>,
     pub pch: Arc<PchSet>,
     pub direct_cpp: Option<Arc<DirectCppToolchain>>,
+    pub zygote: Option<Arc<GccZygotePool>>,
     pub config: RunnerConfig,
     compile_sem: Arc<Semaphore>,
     run_sem: Arc<Semaphore>,
@@ -101,11 +104,13 @@ pub struct Runner {
 }
 
 impl Runner {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         box_pool: Arc<FastBoxPool>,
         cache: Arc<CompilationCache>,
         pch: Arc<PchSet>,
         direct_cpp: Option<Arc<DirectCppToolchain>>,
+        zygote: Option<Arc<GccZygotePool>>,
         config: RunnerConfig,
         compile_concurrency: usize,
         run_concurrency: usize,
@@ -119,6 +124,7 @@ impl Runner {
             cache,
             pch,
             direct_cpp,
+            zygote,
             config,
             compile_sem: Arc::new(Semaphore::new(compile_concurrency)),
             run_sem: Arc::new(Semaphore::new(run_concurrency)),
@@ -171,6 +177,11 @@ impl Runner {
                 return Some(rec);
             }
         };
+        let zygote_plan = if job.language.is_cpp() && self.zygote.is_some() {
+            select_gcc_zygote_plan(&user_opts, &job.source_code)
+        } else {
+            None
+        };
         let pch_selection = if job.language.is_cpp() {
             self.pch.select_for_submission(&user_opts, &job.source_code)
         } else {
@@ -189,7 +200,14 @@ impl Runner {
         };
         let effective_opts =
             self.build_effective_compiler_opts(job, &user_opts, &pch_selection, use_gator_stl);
-        let cache_key = self.compute_cache_key(job, &effective_opts, direct_std.is_some());
+        let backend_tag = if zygote_plan.is_some() {
+            "gcc_zygote_v1"
+        } else if direct_std.is_some() {
+            "direct_v2"
+        } else {
+            "driver_v2"
+        };
+        let cache_key = self.compute_cache_key(job, &effective_opts, backend_tag);
 
         // Singleflight lookup before touching any box or disk (watch channel prevents lost wakeups).
         let cached_entry = loop {
@@ -248,6 +266,7 @@ impl Runner {
         let box_pool = Arc::clone(&self.box_pool);
         let cache = Arc::clone(&self.cache);
         let direct_cpp = self.direct_cpp.clone();
+        let zygote = self.zygote.clone();
         let config = self.config.clone();
         let job_owned = job.clone();
         let pch_owned = match &pch_selection {
@@ -305,7 +324,17 @@ impl Runner {
                         redirect_stderr_to_stdout: true,
                     };
 
-                    let compile_res = if let (Some(std_flag), Some(tc)) =
+                    let compile_res = if let (Some((std_id, pch_id, z_gator_stl)), Some(zyg)) =
+                        (zygote_plan, zygote.as_ref())
+                    {
+                        zyg.compile_cpp(
+                            &sb,
+                            GccZygoteKey { std_id, pch_id },
+                            z_gator_stl,
+                            &compile_limits,
+                            MAX_OUTPUT_BYTES,
+                        )
+                    } else if let (Some(std_flag), Some(tc)) =
                         (direct_std_owned.as_deref(), direct_cpp.as_ref())
                     {
                         let pch_arg = match &pch_owned {
@@ -596,6 +625,11 @@ impl Runner {
                 return Ok(false);
             }
         };
+        let zygote_plan = if job.language.is_cpp() && self.zygote.is_some() {
+            select_gcc_zygote_plan(&user_opts, &job.source_code)
+        } else {
+            None
+        };
         let pch_selection = if job.language.is_cpp() {
             self.pch.select_for_submission(&user_opts, &job.source_code)
         } else {
@@ -621,7 +655,14 @@ impl Runner {
                 &pch_selection,
                 use_gator_stl,
             );
-            let key = self.compute_cache_key(job, &opts, direct_std.is_some());
+            let backend_tag = if zygote_plan.is_some() {
+                "zygote_v1"
+            } else if direct_std.is_some() {
+                "direct_v2"
+            } else {
+                "driver_v2"
+            };
+            let key = self.compute_cache_key(job, &opts, backend_tag);
             (opts, key)
         };
         let binary_name = "a.out";
@@ -666,7 +707,23 @@ impl Runner {
             .await
             .map_err(|_| "compile semaphore closed".to_string())?;
 
-        let res = if let (Some(std_flag), Some(tc)) = (direct_std, self.direct_cpp.as_ref()) {
+        let res = if let (Some((std_id, pch_id, z_gator_stl)), Some(zyg)) =
+            (zygote_plan, self.zygote.as_ref())
+        {
+            let sb_clone = sb.clone();
+            let zyg_clone = Arc::clone(zyg);
+            tokio::task::spawn_blocking(move || {
+                zyg_clone.compile_cpp(
+                    &sb_clone,
+                    GccZygoteKey { std_id, pch_id },
+                    z_gator_stl,
+                    &compile_limits,
+                    MAX_OUTPUT_BYTES,
+                )
+            })
+            .await
+            .map_err(|e| format!("gcc-zygote compile task join: {e}"))??
+        } else if let (Some(std_flag), Some(tc)) = (direct_std, self.direct_cpp.as_ref()) {
             let sb_clone = sb.clone();
             let tc_clone = Arc::clone(tc);
             let std_owned = std_flag.to_string();
@@ -812,7 +869,7 @@ impl Runner {
         &self,
         job: &SubmissionJob,
         effective_opts: &[String],
-        is_direct_cpp: bool,
+        backend_tag: &str,
     ) -> String {
         let mut hasher = Sha256::new();
         hasher.update(&job.source_code);
@@ -821,7 +878,7 @@ impl Runner {
         hasher.update(b"::");
         hasher.update(job.language.id.to_string().as_bytes());
         hasher.update(b"::");
-        hasher.update(if is_direct_cpp { b"direct_v2" } else { b"driver_v2" });
+        hasher.update(backend_tag.as_bytes());
         hasher.update(b"::");
         hasher.update(job.language.compile_cmd.unwrap_or("").as_bytes());
         hasher.update(b"::");

@@ -19,7 +19,25 @@ RUN touch src/main.rs && cargo build --release && \
     strip /src/target/release/gator-judge0-rs
 
 # ------------------------------------------------------------------------------
-# Stage 2: Lean Runtime & Native C/C++ Execution Environment
+# Stage 2: Build pure GCC 13 persistent fork-zygote plugin (gator_gcc_zygote.so)
+# ------------------------------------------------------------------------------
+FROM ubuntu:24.04 AS gcc-plugin-builder
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    g++ \
+    gcc-13-plugin-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src
+COPY rust-runner/zygote/gator-gcc-zygote.cpp ./
+RUN PLUGIN_INC="$(g++ -print-file-name=plugin)/include" && \
+    g++ -shared -fPIC -O2 -fno-rtti -I"$PLUGIN_INC" gator-gcc-zygote.cpp -o /dist-plugin.so && \
+    strip --strip-unneeded /dist-plugin.so
+
+# ------------------------------------------------------------------------------
+# Stage 3: Lean Runtime & Native Pure GCC 13 C/C++ Execution Environment
 # ------------------------------------------------------------------------------
 FROM ubuntu:24.04
 
@@ -46,9 +64,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=rust-builder /src/target/release/gator-judge0-rs /usr/local/bin/gator-judge0-rs
+COPY --from=gcc-plugin-builder /dist-plugin.so /usr/local/lib/gator_gcc_zygote.so
 
 RUN mkdir -p /var/local/lib/isolate && \
-    chmod 0755 /usr/local/bin/gator-judge0-rs
+    chmod 0755 /usr/local/bin/gator-judge0-rs /usr/local/lib/gator_gcc_zygote.so
 
 # Build shared explicit-instantiation STL library so common std::vector,
 # std::map, std::set, and std::sort templates link from a precompiled DSO
@@ -106,11 +125,26 @@ RUN set -eux; \
       mkdir -p "$dir"; \
       /usr/bin/g++ $flag $FAST_CC -x c++-header "$iostream" -o "${dir}/iostream.gch"; \
       printf '#include_next <iostream>\n' > "${dir}/iostream"; \
+      printf '%s\n' \
+        '#include <iostream>' \
+        'extern template std::basic_ostream<char>& std::operator<< <std::char_traits<char>>(std::basic_ostream<char>&, const char*);' \
+        'extern template std::basic_ostream<char>& std::operator<< <std::char_traits<char>>(std::basic_ostream<char>&, char);' \
+        > "${dir}/gator_ios.hpp"; \
+      /usr/bin/g++ $flag $FAST_CC -x c++-header "${dir}/gator_ios.hpp" -o "${dir}/gator_ios.hpp.gch"; \
       printf '#include <iostream>\n#include <iostream>\nint main() { try { throw 42; } catch (int x) { return x == 42 ? 0 : 1; } }\n' > /tmp/pch_canary.cpp; \
       /usr/bin/g++ $flag $FAST_CC $FAST_LD -I"$dir" -H -o /tmp/pch_canary.bin /tmp/pch_canary.cpp 2>/tmp/pch_canary.err; \
       grep -q "^! ${dir}/iostream.gch$" /tmp/pch_canary.err; \
       /tmp/pch_canary.bin; \
       if [ "$tag" != "cpp20" ]; then \
+        printf '%s\n' \
+          '#include <iostream>' \
+          '#include <cstdio>' \
+          '#include <cstdlib>' \
+          '#include <cstring>' \
+          'extern template std::basic_ostream<char>& std::operator<< <std::char_traits<char>>(std::basic_ostream<char>&, const char*);' \
+          'extern template std::basic_ostream<char>& std::operator<< <std::char_traits<char>>(std::basic_ostream<char>&, char);' \
+          > "${dir}/gator_c.hpp"; \
+        /usr/bin/g++ $flag $FAST_CC -x c++-header "${dir}/gator_c.hpp" -o "${dir}/gator_c.hpp.gch"; \
         printf '%s\n' \
           '#include <iostream>' \
           '#include <vector>' \
@@ -161,25 +195,50 @@ RUN set -eux; \
           'extern template void std::sort<std::vector<int>::iterator>(std::vector<int>::iterator, std::vector<int>::iterator);' \
           > "${dir}/stl_gator.hpp"; \
         /usr/bin/g++ $flag $FAST_CC -x c++-header "${dir}/stl_gator.hpp" -o "${dir}/stl_gator.hpp.gch"; \
+        printf '%s\n' \
+          '#include <iostream>' \
+          '#include <vector>' \
+          '#include <string>' \
+          '#include <sstream>' \
+          '#include <algorithm>' \
+          '#include <deque>' \
+          '#include <cstdio>' \
+          '#include <cstdlib>' \
+          '#include <cstring>' \
+          'extern template class std::vector<int>;' \
+          'extern template class std::vector<long long>;' \
+          'extern template class std::vector<double>;' \
+          'extern template class std::vector<char>;' \
+          'extern template class std::vector<std::string>;' \
+          'extern template class std::deque<int>;' \
+          'extern template class std::deque<std::string>;' \
+          'extern template class std::basic_ostringstream<char>;' \
+          'extern template class std::basic_istringstream<char>;' \
+          'extern template void std::sort<std::vector<std::string>::iterator>(std::vector<std::string>::iterator, std::vector<std::string>::iterator);' \
+          'extern template void std::sort<std::vector<int>::iterator>(std::vector<int>::iterator, std::vector<int>::iterator);' \
+          > "${dir}/gator_full.hpp"; \
+        /usr/bin/g++ $flag $FAST_CC -x c++-header "${dir}/gator_full.hpp" -o "${dir}/gator_full.hpp.gch"; \
         printf '#include <iostream>\n#include <vector>\n#include <string>\nint main() { std::vector<std::string> v = {"a"}; return (int)v.size() - 1; }\n' > /tmp/pch_canary.cpp; \
         /usr/bin/g++ $flag $FAST_CC $FAST_LD -include "${dir}/stl_basic.hpp" -H -o /tmp/pch_canary.bin /tmp/pch_canary.cpp -L/usr/local/lib -lgator_stl 2>/tmp/pch_canary.err; \
         grep -q "^! ${dir}/stl_basic.hpp.gch$" /tmp/pch_canary.err; \
         /tmp/pch_canary.bin; \
-        printf '#include <iostream>\n#include <vector>\n#include <string>\n#include <sstream>\n#include <algorithm>\n#include <deque>\nint main() { std::deque<std::string> d; d.push_back("a"); std::ostringstream os; os << d.front(); return os.str() == "a" ? 0 : 1; }\n' > /tmp/pch_canary.cpp; \
-        /usr/bin/g++ $flag $FAST_CC $FAST_LD -include "${dir}/stl_gator.hpp" -H -o /tmp/pch_canary.bin /tmp/pch_canary.cpp -L/usr/local/lib -lgator_stl 2>/tmp/pch_canary.err; \
-        grep -q "^! ${dir}/stl_gator.hpp.gch$" /tmp/pch_canary.err; \
+        printf '#include <iostream>\n#include <vector>\n#include <string>\n#include <sstream>\n#include <algorithm>\n#include <deque>\n#include <cstdio>\n#include <cstdlib>\n#include <cstring>\nint main() { std::deque<std::string> d; d.push_back("a"); std::ostringstream os; os << d.front(); return os.str() == "a" ? 0 : 1; }\n' > /tmp/pch_canary.cpp; \
+        /usr/bin/g++ $flag $FAST_CC $FAST_LD -include "${dir}/gator_full.hpp" -H -o /tmp/pch_canary.bin /tmp/pch_canary.cpp -L/usr/local/lib -lgator_stl 2>/tmp/pch_canary.err; \
+        grep -q "^! ${dir}/gator_full.hpp.gch$" /tmp/pch_canary.err; \
         /tmp/pch_canary.bin; \
         printf '#include <iostream>\n#include <vector>\n#include <string>\n#include <algorithm>\n#include <numeric>\n#include <map>\nint main() { std::vector<std::string> v = {"b","a"}; std::sort(v.begin(), v.end()); std::map<char,int> m; m[v[0][0]]++; return (int)m.size() - 1; }\n' > /tmp/pch_canary.cpp; \
         /usr/bin/g++ $flag $FAST_CC $FAST_LD -include "${dir}/stl_full.hpp" -H -o /tmp/pch_canary.bin /tmp/pch_canary.cpp -L/usr/local/lib -lgator_stl 2>/tmp/pch_canary.err; \
         grep -q "^! ${dir}/stl_full.hpp.gch$" /tmp/pch_canary.err; \
         /tmp/pch_canary.bin; \
-        cd "$dir" && sha256sum iostream.gch stl_basic.hpp.gch stl_gator.hpp.gch stl_full.hpp.gch > pch.sha256; \
+        cd "$dir" && sha256sum iostream.gch gator_ios.hpp.gch gator_c.hpp.gch stl_basic.hpp.gch stl_gator.hpp.gch gator_full.hpp.gch stl_full.hpp.gch > pch.sha256; \
       else \
-        cd "$dir" && sha256sum iostream.gch > pch.sha256; \
+        cd "$dir" && sha256sum iostream.gch gator_ios.hpp.gch > pch.sha256; \
       fi; \
       chmod 0644 "${dir}"/*; \
       rm -f /tmp/pch_canary.cpp /tmp/pch_canary.bin /tmp/pch_canary.err; \
-    done
+    done; \
+    printf '#pragma gator_zygote_fork\n#include "main.cpp"\n' > /usr/local/pch/c++/zygote_harness.cpp; \
+    chmod 0644 /usr/local/pch/c++/zygote_harness.cpp
 
 EXPOSE 2358
 

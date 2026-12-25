@@ -63,7 +63,7 @@ fn main() {
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| "/var/local/lib/isolate/.cache".to_string()),
         );
-        let max_cache_mb: u64 = env_parse("MAX_CACHE_MB", 8);
+        let max_cache_mb: u64 = env_parse("MAX_CACHE_MB", 64);
 
         let pch_dir = PathBuf::from(
             env::var("PCH_BASE_DIR")

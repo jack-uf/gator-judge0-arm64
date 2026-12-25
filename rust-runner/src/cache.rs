@@ -577,3 +577,307 @@ pub fn toolchain_fingerprint(compiler_path: &str) -> String {
         Err(_) => format!("unknown:{compiler_path}"),
     }
 }
+
+#[inline]
+fn is_cpp_word(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b >= 0x80
+}
+
+#[inline]
+fn is_cpp_safe_delim(b: u8) -> bool {
+    matches!(b, b'(' | b')' | b'[' | b']' | b'{' | b'}' | b';' | b',')
+}
+
+#[inline]
+fn is_cpp_op(b: u8) -> bool {
+    b.is_ascii_punctuation() && !is_cpp_safe_delim(b) && b != b'"' && b != b'\'' && b != b'_' && b != b'$'
+}
+
+#[inline]
+fn needs_cpp_space(prev: u8, next: u8) -> bool {
+    if is_cpp_word(prev) && (is_cpp_word(next) || next == b'"' || next == b'\'') {
+        return true;
+    }
+    if is_cpp_op(prev) && is_cpp_op(next) {
+        return true;
+    }
+    if (prev == b'"' || prev == b'\'') && (next == b'"' || next == b'\'' || is_cpp_word(next)) {
+        return true;
+    }
+    false
+}
+
+/// Canonicalize C/C++ source code for compilation-binary cache keys by stripping
+/// comments and redundant horizontal whitespace while keeping string/char/raw-string
+/// literals and preprocessor directives intact.
+///
+/// Automatically preserves exact `\n` line numbers whenever `__LINE__` or
+/// `__builtin_LINE` appears in the source (so replay/trace line numbers stay
+/// byte-for-byte identical). Otherwise also drops empty lines.
+pub fn canonicalize_cpp_source(src: &[u8]) -> Vec<u8> {
+    let preserve_lines = src
+        .windows(8)
+        .any(|w| w == b"__LINE__")
+        || src.windows(14).any(|w| w == b"__builtin_LINE");
+    canonicalize_cpp_with_mode(src, preserve_lines)
+}
+
+fn canonicalize_cpp_with_mode(src: &[u8], preserve_lines: bool) -> Vec<u8> {
+    let n = src.len();
+    let mut out = Vec::with_capacity(n);
+    let mut i = 0usize;
+    let mut at_line_start = true;
+    let mut pending_space = false;
+    let mut last_emitted: Option<u8> = None;
+
+    while i < n {
+        let b = src[i];
+
+        // Newline handling
+        if b == b'\n' {
+            if preserve_lines || !at_line_start {
+                out.push(b'\n');
+                last_emitted = None;
+            }
+            at_line_start = true;
+            pending_space = false;
+            i += 1;
+            continue;
+        }
+
+        // Horizontal whitespace
+        if b == b' ' || b == b'\t' || b == b'\r' || b == 0x0b || b == 0x0c {
+            if !at_line_start {
+                pending_space = true;
+            }
+            i += 1;
+            continue;
+        }
+
+        // Preprocessor directive line (first non-blank token on line is '#')
+        if at_line_start && b == b'#' {
+            at_line_start = false;
+            pending_space = false;
+            let mut in_str: u8 = 0;
+            while i < n {
+                let c = src[i];
+                if in_str != 0 {
+                    out.push(c);
+                    if c == b'\\' && i + 1 < n {
+                        i += 1;
+                        out.push(src[i]);
+                    } else if c == in_str {
+                        in_str = 0;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if c == b'"' || c == b'\'' {
+                    in_str = c;
+                    out.push(c);
+                    i += 1;
+                    continue;
+                }
+                if c == b'\\' && i + 1 < n && src[i + 1] == b'\n' {
+                    out.push(b'\\');
+                    out.push(b'\n');
+                    i += 2;
+                    continue;
+                }
+                if c == b'\\' && i + 2 < n && src[i + 1] == b'\r' && src[i + 2] == b'\n' {
+                    out.push(b'\\');
+                    out.push(b'\n');
+                    i += 3;
+                    continue;
+                }
+                if c == b'/' && i + 1 < n && src[i + 1] == b'/' {
+                    i += 2;
+                    while i < n && src[i] != b'\n' {
+                        i += 1;
+                    }
+                    break;
+                }
+                if c == b'\n' {
+                    break;
+                }
+                if c != b'\r' {
+                    out.push(c);
+                }
+                i += 1;
+            }
+            while matches!(out.last(), Some(b' ' | b'\t')) {
+                out.pop();
+            }
+            last_emitted = out.last().copied();
+            continue;
+        }
+
+        // Line comment //
+        if b == b'/' && i + 1 < n && src[i + 1] == b'/' {
+            i += 2;
+            while i < n && src[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+
+        // Block comment /* ... */
+        if b == b'/' && i + 1 < n && src[i + 1] == b'*' {
+            i += 2;
+            let mut newlines = 0usize;
+            while i + 1 < n && !(src[i] == b'*' && src[i + 1] == b'/') {
+                if src[i] == b'\n' {
+                    newlines += 1;
+                }
+                i += 1;
+            }
+            if i + 1 < n {
+                i += 2;
+            } else {
+                i = n;
+            }
+            if preserve_lines && newlines > 0 {
+                for _ in 0..newlines {
+                    out.push(b'\n');
+                }
+                at_line_start = true;
+                pending_space = false;
+                last_emitted = None;
+            } else if !at_line_start {
+                pending_space = true;
+            }
+            continue;
+        }
+
+        // Raw string literal R"delim(...)delim"
+        if b == b'R' && i + 1 < n && src[i + 1] == b'"' && !last_emitted.map(is_cpp_word).unwrap_or(false) {
+            if let Some(open_paren_rel) = src[i + 2..].iter().position(|&c| c == b'(') {
+                let delim = &src[i + 2..i + 2 + open_paren_rel];
+                if delim.len() <= 16 && !delim.iter().any(|&c| matches!(c, b' ' | b'\t' | b'\n' | b'\\' | b')')) {
+                    if pending_space {
+                        if let Some(prev) = last_emitted {
+                            if needs_cpp_space(prev, b) {
+                                out.push(b' ');
+                            }
+                        }
+                        pending_space = false;
+                    }
+                    let mut end_seq = Vec::with_capacity(delim.len() + 2);
+                    end_seq.push(b')');
+                    end_seq.extend_from_slice(delim);
+                    end_seq.push(b'"');
+                    let body_start = i + 2 + open_paren_rel + 1;
+                    let end_pos = src[body_start..]
+                        .windows(end_seq.len())
+                        .position(|w| w == end_seq.as_slice())
+                        .map(|rel| body_start + rel + end_seq.len())
+                        .unwrap_or(n);
+                    out.extend_from_slice(&src[i..end_pos]);
+                    at_line_start = false;
+                    last_emitted = Some(b'"');
+                    i = end_pos;
+                    continue;
+                }
+            }
+        }
+
+        // Normal string or character literal
+        if b == b'"' || b == b'\'' {
+            if pending_space {
+                if let Some(prev) = last_emitted {
+                    if needs_cpp_space(prev, b) {
+                        out.push(b' ');
+                    }
+                }
+                pending_space = false;
+            }
+            let quote = b;
+            out.push(quote);
+            i += 1;
+            while i < n {
+                let c = src[i];
+                out.push(c);
+                i += 1;
+                if c == b'\\' && i < n {
+                    out.push(src[i]);
+                    i += 1;
+                } else if c == quote {
+                    break;
+                }
+            }
+            at_line_start = false;
+            last_emitted = Some(quote);
+            continue;
+        }
+
+        // Ordinary code byte
+        if pending_space {
+            if let Some(prev) = last_emitted {
+                if needs_cpp_space(prev, b) {
+                    out.push(b' ');
+                }
+            }
+            pending_space = false;
+        }
+        out.push(b);
+        at_line_start = false;
+        last_emitted = Some(b);
+        i += 1;
+    }
+
+    out
+}
+
+/// Hash a ZIP of `additional_files` canonically by sorting entries by filename
+/// and canonicalizing C/C++ source/header entries so zip timestamps, comments,
+/// and formatting variations hit the binary compilation cache.
+pub fn hash_additional_files_canonical(zip_bytes: &[u8]) -> [u8; 32] {
+    let cursor = std::io::Cursor::new(zip_bytes);
+    let Ok(mut archive) = zip::ZipArchive::new(cursor) else {
+        return Sha256::digest(zip_bytes).into();
+    };
+    if archive.len() > 256 {
+        return Sha256::digest(zip_bytes).into();
+    }
+    let mut entries: Vec<(String, Vec<u8>)> = Vec::with_capacity(archive.len());
+    for i in 0..archive.len() {
+        let Ok(mut file) = archive.by_index(i) else {
+            return Sha256::digest(zip_bytes).into();
+        };
+        if file.is_dir() {
+            continue;
+        }
+        if file.size() > 2 * 1024 * 1024 {
+            return Sha256::digest(zip_bytes).into();
+        }
+        let name = file.name().to_string();
+        let mut buf = Vec::with_capacity(file.size() as usize);
+        if file.read_to_end(&mut buf).is_err() {
+            return Sha256::digest(zip_bytes).into();
+        }
+        let lower = name.to_ascii_lowercase();
+        let is_cpp_file = lower.ends_with(".h")
+            || lower.ends_with(".hpp")
+            || lower.ends_with(".hh")
+            || lower.ends_with(".hxx")
+            || lower.ends_with(".c")
+            || lower.ends_with(".cc")
+            || lower.ends_with(".cpp")
+            || lower.ends_with(".cxx");
+        let data = if is_cpp_file {
+            canonicalize_cpp_source(&buf)
+        } else {
+            buf
+        };
+        entries.push((name, data));
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut hasher = Sha256::new();
+    for (name, data) in entries {
+        hasher.update(name.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(&(data.len() as u64).to_le_bytes());
+        hasher.update(&data);
+    }
+    hasher.finalize().into()
+}

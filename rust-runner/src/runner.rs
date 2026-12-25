@@ -1,6 +1,6 @@
 use crate::cache::{
-    select_gcc_zygote_plan, toolchain_fingerprint, CacheEntry, CompilationCache, LookupResult,
-    PchSelection, PchSet,
+    canonicalize_cpp_source, hash_additional_files_canonical, select_gcc_zygote_plan,
+    toolchain_fingerprint, CacheEntry, CompilationCache, LookupResult, PchSelection, PchSet,
 };
 use crate::sandbox::{
     compile_cpp_direct_sandboxed, run_command_sandboxed, stage_cached_binary, DirectCppToolchain,
@@ -207,19 +207,29 @@ impl Runner {
         } else {
             "driver_v2"
         };
-        let cache_key = self.compute_cache_key(job, &effective_opts, backend_tag);
+        let raw_key = self.compute_cache_key(job, &effective_opts, backend_tag, false);
+        let cache_key = if job.language.is_cpp() || job.language.id == 50 {
+            self.compute_cache_key(job, &effective_opts, backend_tag, true)
+        } else {
+            raw_key.clone()
+        };
 
-        // Singleflight lookup before touching any box or disk (watch channel prevents lost wakeups).
-        let cached_entry = loop {
-            match self.cache.lookup_or_claim(&cache_key) {
-                LookupResult::Hit(entry) => break Some(entry),
-                LookupResult::Wait(mut rx) => {
-                    let _ = rx.wait_for(|&done| done).await;
-                    if let Some(entry) = self.cache.lookup_only(&cache_key) {
-                        break Some(entry);
+        // Fast-path exact-source lookup (hits exact binaries AND exact compile errors
+        // with exact column carets). Otherwise coalesce on canonical binary key.
+        let cached_entry = if let Some(exact) = self.cache.lookup_only(&raw_key) {
+            Some(exact)
+        } else {
+            loop {
+                match self.cache.lookup_or_claim(&cache_key) {
+                    LookupResult::Hit(entry) => break Some(entry),
+                    LookupResult::Wait(mut rx) => {
+                        let _ = rx.wait_for(|&done| done).await;
+                        if let Some(entry) = self.cache.lookup_only(&cache_key) {
+                            break Some(entry);
+                        }
                     }
+                    LookupResult::Miss => break None,
                 }
-                LookupResult::Miss => break None,
             }
         };
 
@@ -379,10 +389,9 @@ impl Runner {
                             set_compile_error(&mut rec, Some(b"Compilation time limit exceeded.".to_vec()));
                         } else {
                             if res.status_code == "RE" && is_cacheable_compile_error(&res.stdout) {
-                                cache.store_failure(&cache_key, res.stdout.clone());
-                                if let Some(g) = worker_claim.as_mut() {
-                                    g.disarm();
-                                }
+                                // Store compile errors under the exact raw key only so column carets
+                                // and snippets always match the student's verbatim source code.
+                                cache.store_failure(&raw_key, res.stdout.clone());
                             }
                             set_compile_error(&mut rec, non_empty(res.stdout));
                         }
@@ -665,7 +674,7 @@ impl Runner {
             } else {
                 "driver_v2"
             };
-            let key = self.compute_cache_key(job, &opts, backend_tag);
+            let key = self.compute_cache_key(job, &opts, backend_tag, false);
             (opts, key)
         };
         let binary_name = "a.out";
@@ -873,9 +882,19 @@ impl Runner {
         job: &SubmissionJob,
         effective_opts: &[String],
         backend_tag: &str,
+        canonical: bool,
     ) -> String {
         let mut hasher = Sha256::new();
-        hasher.update(&job.source_code);
+        hasher.update(if canonical {
+            &b"canon_v1::"[..]
+        } else {
+            &b"raw_v1::"[..]
+        });
+        if canonical {
+            hasher.update(&canonicalize_cpp_source(&job.source_code));
+        } else {
+            hasher.update(&job.source_code);
+        }
         hasher.update(b"::");
         hasher.update(std::env::consts::ARCH.as_bytes());
         hasher.update(b"::");
@@ -888,7 +907,11 @@ impl Runner {
         hasher.update(effective_opts.join("\0").as_bytes());
         hasher.update(b"::");
         if let Some(add) = &job.additional_files {
-            hasher.update(Sha256::digest(add));
+            if canonical {
+                hasher.update(hash_additional_files_canonical(add));
+            } else {
+                hasher.update(Sha256::digest(add));
+            }
         }
         hasher.update(b"::");
         hasher.update(self.config.runtime_version.as_bytes());

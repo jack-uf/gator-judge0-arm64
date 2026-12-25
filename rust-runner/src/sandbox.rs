@@ -1,3 +1,4 @@
+use crate::boxd::{is_boxd_available, try_run_via_boxd, BoxdSlot};
 use crate::cgroup::{BoxCgroup, CgroupManager};
 use crate::seccomp::CompiledSeccompFilter;
 use std::ffi::CString;
@@ -38,6 +39,7 @@ pub struct FastSandboxBox {
     pub netns_fd: RawFd,
     pub ipcns_fd: RawFd,
     pub cgroup: Option<BoxCgroup>,
+    pub boxd: Arc<BoxdSlot>,
 }
 
 #[derive(Debug, Clone)]
@@ -188,11 +190,13 @@ impl FastBoxPool {
         }
 
         let seccomp_ok = CompiledSeccompFilter::is_supported();
+        let boxd_ok = is_boxd_available();
         eprintln!(
-            "[fast_sandbox] pre-mounted {} persistent setns pivot_root boxes (per-box net/ipc/mnt + pidfd + seccomp={} + cgroup={})",
+            "[fast_sandbox] pre-mounted {} persistent setns pivot_root boxes (per-box net/ipc/mnt + pidfd + seccomp={} + cgroup={} + boxd={})",
             pool_size,
             seccomp_ok,
-            cgroup_mgr.enabled
+            cgroup_mgr.enabled,
+            boxd_ok
         );
         Ok(Arc::new(Self {
             ready_rx: Mutex::new(ready_rx),
@@ -513,6 +517,7 @@ fn prepare_fast_box(id: u32, cgroup_mgr: &CgroupManager) -> Result<FastSandboxBo
         netns_fd,
         ipcns_fd,
         cgroup,
+        boxd: Arc::new(BoxdSlot::new()),
     })
 }
 
@@ -585,7 +590,7 @@ fn path_to_cstring(p: &Path) -> Option<CString> {
 
 /// Fork directly into PID 1 of a brand-new PID namespace while briefly holding
 /// `FORK_EXEC_LOCK` write lock so no child inherits an open writable binary FD.
-unsafe fn clone_newpid_locked() -> libc::pid_t {
+pub(crate) unsafe fn clone_newpid_locked() -> libc::pid_t {
     let guard = FORK_EXEC_LOCK.write().unwrap_or_else(|e| e.into_inner());
     let pid = libc::syscall(
         libc::SYS_clone,
@@ -752,6 +757,12 @@ pub fn run_command_sandboxed(
 ) -> Result<SandboxResult, String> {
     if argv.is_empty() {
         return Err("empty argv".to_string());
+    }
+
+    // Fast path: lazy persistent PID-1 per-box helper with pre-installed seccomp-bpf
+    // (0 us per-run BPF JIT, 0 us setns/CLONE_NEWPID/uid-drop, zero FORK_EXEC_LOCK).
+    if let Some(res) = try_run_via_boxd(sb, argv, env, stdin_bytes, limits, max_output_bytes) {
+        return res;
     }
 
     let c_argv: Vec<CString> = argv
@@ -1713,7 +1724,7 @@ unsafe fn apply_execution_rlimits(limits: &SandboxLimits) {
     set_rl(libc::RLIMIT_CORE, 0, 0);
 }
 
-fn create_pipe() -> Result<(RawFd, RawFd), String> {
+pub(crate) fn create_pipe() -> Result<(RawFd, RawFd), String> {
     let mut fds = [0i32; 2];
     if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
         return Err(format!("pipe2 failed: {}", std::io::Error::last_os_error()));
@@ -1721,7 +1732,7 @@ fn create_pipe() -> Result<(RawFd, RawFd), String> {
     Ok((fds[0], fds[1]))
 }
 
-fn set_nonblocking(fd: RawFd) {
+pub(crate) fn set_nonblocking(fd: RawFd) {
     unsafe {
         let flags = libc::fcntl(fd, libc::F_GETFL);
         if flags >= 0 {
@@ -1730,7 +1741,7 @@ fn set_nonblocking(fd: RawFd) {
     }
 }
 
-fn close_fd(fd: RawFd) {
+pub(crate) fn close_fd(fd: RawFd) {
     if fd >= 0 {
         unsafe { libc::close(fd) };
     }

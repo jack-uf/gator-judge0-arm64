@@ -31,10 +31,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /src
-COPY rust-runner/zygote/gator-gcc-zygote.cpp ./
+COPY rust-runner/zygote/gator-gcc-zygote.cpp rust-runner/zygote/gator-boxd.c ./
 RUN PLUGIN_INC="$(g++ -print-file-name=plugin)/include" && \
     g++ -shared -fPIC -O2 -fno-rtti -I"$PLUGIN_INC" gator-gcc-zygote.cpp -o /dist-plugin.so && \
-    strip --strip-unneeded /dist-plugin.so
+    strip --strip-unneeded /dist-plugin.so && \
+    gcc -Os -Wall -Wextra gator-boxd.c -o /dist-boxd && \
+    strip /dist-boxd
 
 # ------------------------------------------------------------------------------
 # Stage 3: Lean Runtime & Native Pure GCC 13 C/C++ Execution Environment
@@ -65,9 +67,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 COPY --from=rust-builder /src/target/release/gator-judge0-rs /usr/local/bin/gator-judge0-rs
 COPY --from=gcc-plugin-builder /dist-plugin.so /usr/local/lib/gator_gcc_zygote.so
+COPY --from=gcc-plugin-builder /dist-boxd /usr/local/bin/gator-boxd
 
 RUN mkdir -p /var/local/lib/isolate && \
-    chmod 0755 /usr/local/bin/gator-judge0-rs /usr/local/lib/gator_gcc_zygote.so
+    chmod 0755 /usr/local/bin/gator-judge0-rs /usr/local/lib/gator_gcc_zygote.so /usr/local/bin/gator-boxd
 
 # Build shared explicit-instantiation STL library so common std::vector,
 # std::map, std::set, and std::sort templates link from a precompiled DSO

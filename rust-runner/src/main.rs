@@ -1,4 +1,5 @@
 mod api;
+mod boxd;
 mod cache;
 mod cgroup;
 mod runner;

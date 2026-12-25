@@ -89,6 +89,21 @@ struct LinkConfig {
 };
 
 static bool g_in_worker = false;
+static pid_t g_worker_as_pid = -1;
+static ZygoteRequest g_worker_req {};
+static const LinkConfig* g_worker_lc = nullptr;
+
+static const char* kChildEnv[] = {
+    "HOME=/tmp",
+    "TMPDIR=/tmp",
+    "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    "LANG=C.UTF-8",
+    nullptr,
+};
+
+static void worker_fatal_sig(int sig) {
+    _exit(128 + (sig & 0x7f));
+}
 
 static std::string run_cmd_trim(const char* cmd) {
     FILE* fp = popen(cmd, "r");
@@ -125,8 +140,10 @@ static bool probe_link_config(LinkConfig& lc) {
     lc.has_gator_stl = (access("/usr/local/lib/libgator_stl.so", R_OK) == 0);
     lc.mold_prefix = {
         "/usr/bin/mold",
+        "--no-fork",
         "--threads=1",
         "--build-id=none",
+        "-s",
         "-z", "norelro",
         "--no-rosegment",
         "-dynamic-linker", dyn_linker,
@@ -225,8 +242,37 @@ static void on_finish(void*, void*) {
     }
     fflush(stdout);
     fflush(stderr);
-    int rc = seen_error() ? 1 : 0;
-    _exit(rc);
+
+    int as_st = 0;
+    if (g_worker_as_pid > 0) {
+        while (waitpid(g_worker_as_pid, &as_st, 0) < 0 && errno == EINTR) {}
+        g_worker_as_pid = -1;
+    }
+
+    if (seen_error()) {
+        _exit(1);
+    }
+    if (WIFSIGNALED(as_st)) {
+        _exit(128 + (WTERMSIG(as_st) & 0x7f));
+    }
+    if (!WIFEXITED(as_st) || WEXITSTATUS(as_st) != 0) {
+        _exit(WIFEXITED(as_st) ? (WEXITSTATUS(as_st) & 0x7f) : 1);
+    }
+
+    // Link `/tmp/main.o` -> `/box/a.out` directly in PID 1 via `mold --no-fork -s`.
+    // Eliminates BOTH the extra cc1plus fork and the mold fork (total 1 page-table clone).
+    const LinkConfig& lc = *g_worker_lc;
+    std::vector<char*> argv;
+    argv.reserve(lc.mold_prefix.size() + lc.mold_suffix.size() + 4);
+    for (const auto& s : lc.mold_prefix) argv.push_back(const_cast<char*>(s.c_str()));
+    if (g_worker_req.use_gator_stl && lc.has_gator_stl) {
+        argv.push_back(const_cast<char*>("-L/usr/local/lib"));
+        argv.push_back(const_cast<char*>("-lgator_stl"));
+    }
+    for (const auto& s : lc.mold_suffix) argv.push_back(const_cast<char*>(s.c_str()));
+    argv.push_back(nullptr);
+    execve(argv[0], argv.data(), const_cast<char* const*>(kChildEnv));
+    _exit(127);
 }
 
 static void handle_zygote_fork(cpp_reader* /*pfile*/) {
@@ -423,91 +469,53 @@ static void handle_zygote_fork(cpp_reader* /*pfile*/) {
                 }
                 if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) _exit(213);
 
-                // Overlap real GCC 13 `cc1plus` -> pipe -> GNU `as` inside the sandbox!
+                // Overlap real GCC 13 `cc1plus` (directly in PID 1!) -> pipe -> GNU `as` (via vfork).
+                // Total page-table clones per cold compile: 1 (instead of 3!).
+                apply_rlimits(req);
+
+                // PID 1 in a PID namespace ignores default-action fatal signals unless handled;
+                // install an explicit _exit(128+sig) handler so RLIMIT_CPU/SIGSEGV terminate cleanly.
+                struct sigaction sa {};
+                sa.sa_handler = worker_fatal_sig;
+                sigemptyset(&sa.sa_mask);
+                for (int sig : {SIGXCPU, SIGXFSZ, SIGSEGV, SIGBUS, SIGABRT, SIGFPE, SIGILL}) {
+                    sigaction(sig, &sa, nullptr);
+                }
+
                 int asm_pipe[2];
-                if (pipe(asm_pipe) != 0) _exit(214);
+                if (pipe2(asm_pipe, O_CLOEXEC) != 0) _exit(214);
 
-                const char* child_env[] = {
-                    "HOME=/tmp",
-                    "TMPDIR=/tmp",
-                    "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-                    "LANG=C.UTF-8",
-                    nullptr,
-                };
+                // Pre-build argv BEFORE vfork() so the vfork child touches zero heap memory.
+                char* as_argv[16];
+                size_t argc = 0;
+                for (const auto& s : lc.as_args) {
+                    if (argc + 1 < 16) as_argv[argc++] = const_cast<char*>(s.c_str());
+                }
+                as_argv[argc] = nullptr;
 
-                pid_t as_pid = (pid_t)syscall(SYS_clone, (long)SIGCHLD, 0, 0, 0, 0);
+                pid_t as_pid = vfork();
                 if (as_pid < 0) _exit(214);
                 if (as_pid == 0) {
-                    apply_rlimits(req);
-                    close(asm_pipe[1]);
-                    dup2(asm_pipe[0], STDIN_FILENO);
-                    close(asm_pipe[0]);
-                    std::vector<char*> argv;
-                    for (auto& s : lc.as_args) argv.push_back(const_cast<char*>(s.c_str()));
-                    argv.push_back(nullptr);
-                    execve(argv[0], argv.data(), const_cast<char* const*>(child_env));
+                    if (dup2(asm_pipe[0], STDIN_FILENO) < 0) _exit(214);
+                    execve(as_argv[0], as_argv, const_cast<char* const*>(kChildEnv));
                     _exit(127);
-                }
-
-                pid_t cc1_pid = (pid_t)syscall(SYS_clone, (long)SIGCHLD, 0, 0, 0, 0);
-                if (cc1_pid < 0) {
-                    kill(as_pid, SIGKILL);
-                    _exit(214);
-                }
-                if (cc1_pid == 0) {
-                    apply_rlimits(req);
-                    close(asm_pipe[0]);
-                    FILE* nf = fdopen(asm_pipe[1], "w");
-                    if (!nf) _exit(214);
-                    // Replace closed dummy asm_out_file with live pipe straight to `as`!
-                    asm_out_file = nf;
-                    g_in_worker = true;
-                    // Return directly into GCC 13's parser to compile `#include "main.cpp"`!
-                    return;
                 }
 
                 close(asm_pipe[0]);
-                close(asm_pipe[1]);
-
-                int cc1_st = 0, as_st = 0;
-                while (waitpid(cc1_pid, &cc1_st, 0) < 0 && errno == EINTR) {}
-                while (waitpid(as_pid, &as_st, 0) < 0 && errno == EINTR) {}
-
-                if (WIFSIGNALED(cc1_st)) _exit(128 + (WTERMSIG(cc1_st) & 0x7f));
-                if (!WIFEXITED(cc1_st) || WEXITSTATUS(cc1_st) != 0) {
-                    _exit(WIFEXITED(cc1_st) ? (WEXITSTATUS(cc1_st) & 0x7f) : 1);
+                FILE* nf = fdopen(asm_pipe[1], "w");
+                if (!nf) {
+                    kill(as_pid, SIGKILL);
+                    _exit(214);
                 }
-                if (WIFSIGNALED(as_st)) _exit(128 + (WTERMSIG(as_st) & 0x7f));
-                if (!WIFEXITED(as_st) || WEXITSTATUS(as_st) != 0) {
-                    _exit(WIFEXITED(as_st) ? (WEXITSTATUS(as_st) & 0x7f) : 1);
-                }
-
-                // Link `/tmp/main.o` -> `/box/a.out` via `mold` (PID 4).
-                pid_t mold_pid = (pid_t)syscall(SYS_clone, (long)SIGCHLD, 0, 0, 0, 0);
-                if (mold_pid < 0) _exit(214);
-                if (mold_pid == 0) {
-                    apply_rlimits(req);
-                    std::vector<char*> argv;
-                    for (auto& s : lc.mold_prefix) argv.push_back(const_cast<char*>(s.c_str()));
-                    if (req.use_gator_stl && lc.has_gator_stl) {
-                        argv.push_back(const_cast<char*>("-L/usr/local/lib"));
-                        argv.push_back(const_cast<char*>("-lgator_stl"));
-                    }
-                    for (auto& s : lc.mold_suffix) argv.push_back(const_cast<char*>(s.c_str()));
-                    argv.push_back(nullptr);
-                    execve(argv[0], argv.data(), const_cast<char* const*>(child_env));
-                    _exit(127);
-                }
-
-                close(STDIN_FILENO);
-                close(STDOUT_FILENO);
-                close(STDERR_FILENO);
-
-                int mold_st = 0;
-                while (waitpid(mold_pid, &mold_st, 0) < 0 && errno == EINTR) {}
-                if (WIFSIGNALED(mold_st)) _exit(128 + (WTERMSIG(mold_st) & 0x7f));
-                if (WIFEXITED(mold_st)) _exit(WEXITSTATUS(mold_st) & 0x7f);
-                _exit(1);
+                // Replace closed dummy asm_out_file with live pipe straight to `as`!
+                asm_out_file = nf;
+                g_worker_as_pid = as_pid;
+                g_worker_req = req;
+                g_worker_lc = &lc;
+                g_in_worker = true;
+                // Return directly into GCC 13's parser in PID 1; on_finish() reaps `as`
+                // and execve()s `mold --no-fork -s`!
+                return;
             }
 
             close(mntns_fd);

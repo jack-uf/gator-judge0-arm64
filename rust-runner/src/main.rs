@@ -1,7 +1,9 @@
 mod api;
 mod cache;
+mod cgroup;
 mod runner;
 mod sandbox;
+mod seccomp;
 mod types;
 mod zygote;
 
@@ -12,6 +14,7 @@ use api::{
 use axum::routing::{get, post};
 use axum::Router;
 use cache::{CompilationCache, PchSet};
+use cgroup::CgroupManager;
 use runner::{Runner, RunnerConfig};
 use sandbox::{DirectCppToolchain, FastBoxPool};
 use std::env;
@@ -72,6 +75,10 @@ fn main() {
             && env_parse::<u8>("USE_MOLD", 1) != 0;
         let use_zygote = env_parse::<u8>("USE_GCC_ZYGOTE", 1) != 0;
 
+        // Initialize cgroup v2 hierarchy BEFORE spawning worker threads/boxes so
+        // PID 1 vacates the root cgroup and `+memory +pids` can be delegated cleanly.
+        let cgroup_mgr = CgroupManager::init();
+
         // Run PCH verification, direct toolchain probe, and pre-mounted box setup in parallel.
         let (pch, direct_cpp, box_pool) = std::thread::scope(|s| {
             let h_pch = s.spawn(|| Arc::new(PchSet::load(&pch_dir)));
@@ -82,7 +89,7 @@ fn main() {
                     None
                 }
             });
-            let h_pool = s.spawn(|| FastBoxPool::new(pool_size));
+            let h_pool = s.spawn(|| FastBoxPool::new(pool_size, &cgroup_mgr));
             (
                 h_pch.join().expect("pch load"),
                 h_tc.join().expect("toolchain probe"),

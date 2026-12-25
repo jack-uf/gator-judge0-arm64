@@ -1,3 +1,5 @@
+use crate::cgroup::{BoxCgroup, CgroupManager};
+use crate::seccomp::CompiledSeccompFilter;
 use std::ffi::CString;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
@@ -35,6 +37,7 @@ pub struct FastSandboxBox {
     pub mntns_fd: RawFd,
     pub netns_fd: RawFd,
     pub ipcns_fd: RawFd,
+    pub cgroup: Option<BoxCgroup>,
 }
 
 #[derive(Debug, Clone)]
@@ -49,6 +52,7 @@ pub struct SandboxLimits {
     pub max_open_files: u64,
     pub enable_network: bool,
     pub redirect_stderr_to_stdout: bool,
+    pub apply_seccomp: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -170,22 +174,25 @@ pub struct FastBoxPool {
 }
 
 impl FastBoxPool {
-    pub fn new(pool_size: u32) -> Result<Arc<Self>, String> {
+    pub fn new(pool_size: u32, cgroup_mgr: &CgroupManager) -> Result<Arc<Self>, String> {
         fs::create_dir_all(FAST_BOX_ROOT)
             .map_err(|e| format!("create fast box root {FAST_BOX_ROOT}: {e}"))?;
 
         let (ready_tx, ready_rx) = tokio::sync::mpsc::channel(pool_size as usize + 8);
 
         for id in 0..pool_size {
-            let sb = prepare_fast_box(id)?;
+            let sb = prepare_fast_box(id, cgroup_mgr)?;
             ready_tx
                 .try_send(sb)
                 .map_err(|_| "fast box pool channel full".to_string())?;
         }
 
+        let seccomp_ok = CompiledSeccompFilter::is_supported();
         eprintln!(
-            "[fast_sandbox] pre-mounted {} persistent setns pivot_root boxes (per-box net/ipc/mnt + pidfd)",
-            pool_size
+            "[fast_sandbox] pre-mounted {} persistent setns pivot_root boxes (per-box net/ipc/mnt + pidfd + seccomp={} + cgroup={})",
+            pool_size,
+            seccomp_ok,
+            cgroup_mgr.enabled
         );
         Ok(Arc::new(Self {
             ready_rx: Mutex::new(ready_rx),
@@ -369,7 +376,7 @@ fn create_pivoted_mntns(rootdir: &Path) -> Result<RawFd, String> {
     res
 }
 
-fn prepare_fast_box(id: u32) -> Result<FastSandboxBox, String> {
+fn prepare_fast_box(id: u32, cgroup_mgr: &CgroupManager) -> Result<FastSandboxBox, String> {
     let base = PathBuf::from(FAST_BOX_ROOT).join(id.to_string());
     let rootdir = base.join("root");
     let boxdir = rootdir.join("box");
@@ -496,6 +503,7 @@ fn prepare_fast_box(id: u32) -> Result<FastSandboxBox, String> {
     let mntns_fd = create_pivoted_mntns(&rootdir)?;
     let netns_fd = create_empty_netns()?;
     let ipcns_fd = create_isolated_ipcns()?;
+    let cgroup = cgroup_mgr.prepare_box(id);
 
     Ok(FastSandboxBox {
         id,
@@ -504,6 +512,7 @@ fn prepare_fast_box(id: u32) -> Result<FastSandboxBox, String> {
         mntns_fd,
         netns_fd,
         ipcns_fd,
+        cgroup,
     })
 }
 
@@ -762,6 +771,18 @@ pub fn run_command_sandboxed(
     let c_box = CString::new("/box").unwrap();
     let uid = FIRST_UID + sb.id;
     let net_fd = if limits.enable_network { -1 } else { sb.netns_fd };
+    let seccomp_filter = if limits.apply_seccomp && CompiledSeccompFilter::is_supported() {
+        Some(CompiledSeccompFilter::cached(limits.enable_network))
+    } else {
+        None
+    };
+
+    let cg_procs_fd = if let Some(cg) = &sb.cgroup {
+        cg.configure_if_changed(limits.memory_limit_kb, limits.max_procs);
+        cg.procs_fd
+    } else {
+        -1
+    };
 
     let (in_rd, in_wr) = if stdin_bytes.is_empty() {
         (-1, -1)
@@ -793,6 +814,12 @@ pub fn run_command_sandboxed(
     if child_pid == 0 {
         // === PID 1 IN NEW PID NAMESPACE (100% async-signal-safe syscalls only!) ===
         unsafe {
+            // Join this box's cgroup v2 BEFORE entering namespaces or closing FDs
+            // so PID 1, PID 2, and all descendants are strictly bounded by memory.max + pids.max.
+            if cg_procs_fd >= 0 {
+                let zero = b"0\n";
+                let _ = libc::write(cg_procs_fd, zero.as_ptr() as *const libc::c_void, zero.len());
+            }
             enter_namespaces_and_setup_fds(
                 sb.mntns_fd,
                 net_fd,
@@ -816,6 +843,11 @@ pub fn run_command_sandboxed(
             if target_pid == 0 {
                 apply_execution_rlimits(limits);
                 libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+                if let Some(ref filter) = seccomp_filter {
+                    if filter.install() != 0 {
+                        write_meta_and_exit(2, 213, 1);
+                    }
+                }
 
                 for attempt in 0..32u32 {
                     libc::execve(c_argv[0].as_ptr(), argv_ptrs.as_ptr(), env_ptrs.as_ptr());
@@ -885,6 +917,7 @@ pub fn run_command_sandboxed(
         limits,
         max_output_bytes,
         wall_start,
+        sb.cgroup.as_ref(),
     )
 }
 
@@ -949,8 +982,10 @@ pub fn compile_cpp_direct_sandboxed(
 
     let mut mold_args: Vec<CString> = vec![
         tc.mold_bin.clone(),
+        CString::new("--no-fork").unwrap(),
         CString::new("--threads=1").unwrap(),
         CString::new("--build-id=none").unwrap(),
+        CString::new("-s").unwrap(),
         CString::new("-z").unwrap(),
         CString::new("norelro").unwrap(),
         CString::new("--no-rosegment").unwrap(),
@@ -1135,6 +1170,7 @@ pub fn compile_cpp_direct_sandboxed(
         limits,
         max_output_bytes,
         wall_start,
+        None,
     )
 }
 
@@ -1155,6 +1191,7 @@ fn collect_direct_child(
     limits: &SandboxLimits,
     max_output_bytes: usize,
     wall_start: Instant,
+    cgroup: Option<&BoxCgroup>,
 ) -> Result<SandboxResult, String> {
     let pidfd = unsafe { libc::syscall(SYS_PIDFD_OPEN, child_pid, 0u32) as RawFd };
 
@@ -1177,11 +1214,18 @@ fn collect_direct_child(
     let mut timed_out = false;
     let mut tmp = [0u8; 8192];
 
+    let kill_box = |cg: Option<&BoxCgroup>| {
+        if let Some(c) = cg {
+            c.kill_all();
+        }
+        unsafe { libc::kill(child_pid, libc::SIGKILL) };
+    };
+
     while in_open || out_open || err_open {
         let now = Instant::now();
         if now >= deadline {
             timed_out = true;
-            unsafe { libc::kill(child_pid, libc::SIGKILL) };
+            kill_box(cgroup);
             break;
         }
         let rem_ms = (deadline - now).as_millis().min(50) as libc::c_int;
@@ -1328,7 +1372,7 @@ fn collect_direct_child(
                 let now = Instant::now();
                 if now >= deadline {
                     timed_out = true;
-                    unsafe { libc::kill(child_pid, libc::SIGKILL) };
+                    kill_box(cgroup);
                     break;
                 }
                 let rem_ms = (deadline - now).as_millis().min(i32::MAX as u128) as libc::c_int;
@@ -1343,12 +1387,12 @@ fn collect_direct_child(
                         continue;
                     }
                     timed_out = true;
-                    unsafe { libc::kill(child_pid, libc::SIGKILL) };
+                    kill_box(cgroup);
                     break;
                 }
                 if pr == 0 {
                     timed_out = true;
-                    unsafe { libc::kill(child_pid, libc::SIGKILL) };
+                    kill_box(cgroup);
                 }
                 break;
             }
@@ -1365,7 +1409,7 @@ fn collect_direct_child(
                 }
                 if Instant::now() >= deadline {
                     timed_out = true;
-                    unsafe { libc::kill(child_pid, libc::SIGKILL) };
+                    kill_box(cgroup);
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(1));
@@ -1409,7 +1453,36 @@ fn collect_direct_child(
         + (rusage.ru_utime.tv_usec as f64 / 1_000_000.0)
         + (rusage.ru_stime.tv_sec as f64)
         + (rusage.ru_stime.tv_usec as f64 / 1_000_000.0);
-    let max_rss_kb = rusage.ru_maxrss.max(0) as u64;
+    let mut max_rss_kb = rusage.ru_maxrss.max(0) as u64;
+
+    // Only touch cgroup sysfs on abnormal exit (SIGKILL, timeout, or PID 1 crash)
+    // so clean exit-0 runs pay zero cgroup sysfs syscalls.
+    let abnormal = timed_out
+        || meta_len != 2
+        || (meta_len == 2 && meta[0] == 1 && meta[1] == 9)
+        || libc::WIFSIGNALED(wstatus);
+    if abnormal {
+        if let Some(cg) = cgroup {
+            cg.kill_all();
+            if cg.check_and_consume_oom() {
+                let peak = cg.read_peak_kb();
+                if peak > max_rss_kb {
+                    max_rss_kb = peak;
+                }
+                return Ok(SandboxResult {
+                    stdout: out_buf,
+                    stderr: err_buf,
+                    exit_code: None,
+                    exit_signal: Some(9),
+                    cpu_secs,
+                    wall_secs,
+                    max_rss_kb,
+                    status_code: "SG",
+                    message: Some("Memory limit exceeded".to_string()),
+                });
+            }
+        }
+    }
 
     if timed_out {
         return Ok(SandboxResult {

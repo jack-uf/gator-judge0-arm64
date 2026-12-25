@@ -455,7 +455,7 @@ impl CompilationCache {
         // Open with O_NOFOLLOW so a symlink swap cannot escape the sandbox,
         // and copy bounded bytes to a fresh root-owned file.
         let copy_ok = (|| -> std::io::Result<u64> {
-            let mut src = fs::OpenOptions::new()
+            let src = fs::OpenOptions::new()
                 .read(true)
                 .custom_flags(libc::O_NOFOLLOW)
                 .open(src_binary)?;

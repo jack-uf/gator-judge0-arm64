@@ -117,7 +117,7 @@ RUN set -eux; \
     iostream=$(printf '#include <iostream>\n' | /usr/bin/g++ -x c++ -M - | tr ' ' '\n' | grep -m1 '/iostream$' || true); \
     test -n "$iostream" || { echo "PCH: could not resolve <iostream>"; exit 1; }; \
     FAST_CC="-O0 -pipe -g0 -fno-ident -fno-stack-protector -fno-stack-clash-protection -fno-pie -ftrack-macro-expansion=0 -fno-canonical-system-headers"; \
-    FAST_LD="-no-pie -fno-use-linker-plugin -fuse-ld=mold -Wl,--threads=1,--build-id=none,-z,norelro,--no-rosegment"; \
+    FAST_LD="-no-pie -fno-use-linker-plugin -fuse-ld=mold -Wl,--no-fork,--threads=1,--build-id=none,-s,-z,norelro,--no-rosegment"; \
     for spec in "gnu17:" "cpp17:-std=c++17" "cpp20:-std=c++20"; do \
       tag="${spec%%:*}"; \
       flag="${spec#*:}"; \

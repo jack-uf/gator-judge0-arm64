@@ -322,6 +322,7 @@ impl Runner {
                         max_open_files: COMPILE_MAX_OPEN_FILES,
                         enable_network: false,
                         redirect_stderr_to_stdout: true,
+                        apply_seccomp: false,
                     };
 
                     let compile_res = if let (Some((std_id, pch_id, z_gator_stl)), Some(zyg)) =
@@ -416,6 +417,7 @@ impl Runner {
                     max_open_files: RUN_MAX_OPEN_FILES,
                     enable_network: job_owned.enable_network,
                     redirect_stderr_to_stdout: job_owned.redirect_stderr_to_stdout,
+                    apply_seccomp: true,
                 };
                 let run_res = match run_command_sandboxed(
                     &sb,
@@ -584,6 +586,7 @@ impl Runner {
             max_open_files: COMPILE_MAX_OPEN_FILES,
             enable_network: false,
             redirect_stderr_to_stdout: true,
+            apply_seccomp: false,
         };
 
         if job.language.is_project() {
@@ -847,7 +850,7 @@ impl Runner {
             let has_linker = opts.iter().any(|o| o.starts_with("-fuse-ld="));
             if self.config.use_mold && !has_linker {
                 opts.push("-fuse-ld=mold".to_string());
-                opts.push("-Wl,--threads=1,--build-id=none,-z,norelro,--no-rosegment".to_string());
+                opts.push("-Wl,--no-fork,--threads=1,--build-id=none,-s,-z,norelro,--no-rosegment".to_string());
             }
         }
         if job.language.is_cpp() {
@@ -918,6 +921,7 @@ impl Runner {
             max_open_files: RUN_MAX_OPEN_FILES,
             enable_network: job.enable_network,
             redirect_stderr_to_stdout: job.redirect_stderr_to_stdout,
+            apply_seccomp: true,
         };
 
         let res = self

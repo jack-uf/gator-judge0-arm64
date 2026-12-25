@@ -1,6 +1,7 @@
 require 'digest'
 require 'fileutils'
 require 'json'
+require 'rbconfig'
 
 module CompilationCache
   CACHE_DIR = ENV["COMPILATION_CACHE_DIR"].presence || Rails.root.join("tmp", "cache", "binaries").to_s
@@ -15,7 +16,7 @@ module CompilationCache
     opts = effective_compiler_options || submission.compiler_options.to_s
     Digest::SHA256.hexdigest([
       submission.source_code,
-      "aarch64",
+      RbConfig::CONFIG["host_cpu"].to_s,
       submission.language_id.to_s,
       submission.language&.compile_cmd.to_s,
       opts,

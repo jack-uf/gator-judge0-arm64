@@ -12,7 +12,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.arm64
-    image: judge0:arm64-native
+    image: ${JUDGE0_IMAGE:-judge0:gator-native}
     pull_policy: never
     volumes:
       - ./judge0-src:/api
@@ -36,9 +36,14 @@ services:
         condition: service_healthy
 
   worker:
-    image: judge0:arm64-native
+    image: ${JUDGE0_IMAGE:-judge0:gator-native}
     pull_policy: never
     command: ["./scripts/workers"]
+    shm_size: "1gb"
+    environment:
+      COMPILATION_CACHE_DIR: /dev/shm/judge0-cache
+    tmpfs:
+      - /var/local/lib/isolate:exec,size=512m,uid=1000,gid=1000
     volumes:
       - ./judge0-src:/api
       - ./isolate-wrapper.sh:/usr/local/bin/isolate:ro

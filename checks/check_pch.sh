@@ -242,13 +242,28 @@ cp "$WORK/io.cpp" "$BOXDIR/main.cpp"
 compile "final binary" "-I$PCHDIR"
 expect_compile "the program the code below runs" pch 0
 
-# e_machine at offset 18 of the ELF header: b7 00 is EM_AARCH64 on a
-# little-endian host. This is what replaces `file`, which the image does not ship.
-expected_machine=" b7 00"
+# e_machine at offset 18 of the ELF header: b7 00 is EM_AARCH64, 3e 00 is
+# EM_X86_64 on little-endian hosts. Replaces `file`, which the image omits.
+host_arch=$(uname -m)
+case "$host_arch" in
+  aarch64|arm64)
+    expected_machine=" b7 00"
+    expected_triplet="aarch64-linux-gnu"
+    ;;
+  x86_64|amd64)
+    expected_machine=" 3e 00"
+    expected_triplet="x86_64-linux-gnu"
+    ;;
+  *)
+    bad "unexpected container architecture: $host_arch"
+    expected_machine=""
+    expected_triplet=""
+    ;;
+esac
 actual_machine=$(od -An -tx1 -j18 -N2 "$BOXDIR/out.bin" 2>/dev/null)
-expect "the PCH-built executable is an ARM64 ELF" "$expected_machine" "$actual_machine"
+expect "the PCH-built executable is a native $host_arch ELF" "$expected_machine" "$actual_machine"
 
-expect "the compiler targets aarch64" "aarch64-linux-gnu" "$("$CXX" -dumpmachine)"
+expect "the compiler targets $expected_triplet" "$expected_triplet" "$("$CXX" -dumpmachine)"
 
 rm -f "$WORK/run-meta.txt"
 RUN_OUTPUT=$(isolate -b "$BOX" -s -M "$WORK/run-meta.txt" --stderr-to-stdout -i /dev/null \

@@ -1,16 +1,18 @@
 # ==============================================================================
-# Native Judge0 for ARM64 (Apple Silicon M1/M2/M3)
+# Native Multi-Arch Judge0 (Linux / macOS / Windows WSL2 — arm64 & amd64)
 # ==============================================================================
 
 # ------------------------------------------------------------------------------
-# Stage 1: Build native ARM64 Isolate Sandbox
+# Stage 1: Build native Isolate Sandbox (arm64 or amd64)
 # ------------------------------------------------------------------------------
 FROM ubuntu:22.04 AS isolate-builder
 
 ENV DEBIAN_FRONTEND=noninteractive
 
-RUN test "$(dpkg --print-architecture)" = arm64 || \
-    { echo "This image requires ARM64. Use an Apple Silicon Mac with Docker Desktop." >&2; exit 1; }
+RUN arch="$(dpkg --print-architecture)" && \
+    case "$arch" in arm64|amd64) ;; *) \
+      echo "Unsupported architecture: $arch (supported: arm64, amd64)." >&2; exit 1 ;; \
+    esac
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     git \
@@ -104,7 +106,7 @@ RUN chmod 755 /usr/local/bin/isolate && chmod 4755 /usr/local/bin/isolate.bin
 # built here from this image's own toolchain, headers and defaults. The exact
 # identity it has to match is:
 #
-#   architecture      aarch64 -- the only architecture this image builds for
+#   architecture      matches the host Docker architecture (arm64 or amd64)
 #   compiler binary   /usr/bin/g++, the compiler the C++ language invokes
 #   compiler version  whatever this base image ships (11.4.0 today)
 #   C++ standard      the driver's default for C++ (gnu++17 on GCC 11), because

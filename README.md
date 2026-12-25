@@ -1,26 +1,38 @@
-# Gator++ Judge0 for Apple Silicon
+# Gator++ Native Judge0 (macOS, Windows, Linux)
 
-Run Gator++ C++ challenges locally on an Apple Silicon Mac using Judge0 and Docker Desktop.
+Run Gator++ C++ challenges locally on **macOS (Apple Silicon & Intel)**, **Windows (Docker Desktop with WSL 2)**, or **Linux (`x86_64` & `arm64`)** using a single native Docker build with zero x86 emulation.
 
 ## What you need
 
-- An Apple Silicon Mac (M1 or newer).
-- Docker Desktop installed and running.
+- macOS (Apple Silicon or Intel), Windows 10/11 (with WSL 2), or Linux (`x86_64` or `arm64`).
+- Docker Desktop (macOS/Windows) or Docker Engine with Compose v2 (Linux) installed and running.
 - Git and an internet connection for the first build.
 
-Everything else is included. You do not need to install Ruby, a compiler, or a database on your Mac.
+Everything else is included. You do not need to install Ruby, a compiler, or a database on your machine.
 
 ## Start Judge0
 
-Clone the repository and start it:
+### Fast single-container Rust runner (recommended)
+
+For Gator++ local development and high-throughput runs, use the drop-in Rust runner (`gator-judge0-rs`). It replaces Rails, Resque, Postgres, and Redis with one ~7 MiB RSS container using persistent `setns`/`pivot_root` sandboxes (per-box mount, network, and IPC namespaces), direct `cc1plus | as && mold` compilation, and multi-standard C++ precompiled headers:
 
 ```sh
 git clone https://github.com/jack-uf/gator-judge0-arm64.git
 cd gator-judge0-arm64
+docker compose -f docker-compose.rust.yml up -d --build --wait
+```
+
+On Windows, clone inside the WSL 2 Linux filesystem (for example `~/gator-judge0-arm64`) rather than `/mnt/c/...` so Docker mounts stay fast.
+
+### Classic Ruby Judge0 stack
+
+If you need full upstream Postgres/Redis persistence:
+
+```sh
 docker compose up -d --build --wait --wait-timeout 180
 ```
 
-The first build takes a few minutes. The command waits until Judge0 is ready. Then check that it responds:
+Then check that Judge0 responds:
 
 ```sh
 curl -fsS http://localhost:2358/languages

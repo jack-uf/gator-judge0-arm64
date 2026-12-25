@@ -1,0 +1,31 @@
+name: gator-judge0-rust
+
+services:
+  judge0:
+    build:
+      context: .
+      dockerfile: Dockerfile.rust
+    image: ${JUDGE0_RUST_IMAGE:-judge0:gator-rust}
+    pull_policy: never
+    ports:
+      - "127.0.0.1:2358:2358"
+    shm_size: "1gb"
+    tmpfs:
+      - /var/local/lib/isolate:exec,size=512m
+    environment:
+      PORT: "2358"
+      MALLOC_ARENA_MAX: "2"
+      COMPILATION_CACHE_DIR: /var/local/lib/isolate/.cache
+      MAX_CACHE_MB: "8"
+      ISOLATE_POOL_SIZE: "48"
+      MAX_QUEUE_SIZE: "500"
+      MAX_STORED_SUBMISSIONS: "256"
+      USE_MOLD: "1"
+    privileged: true
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "--max-time", "2", "http://localhost:2358/languages/54"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+      start_period: 2s

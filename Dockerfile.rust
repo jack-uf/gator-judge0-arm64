@@ -1,0 +1,186 @@
+# ==============================================================================
+# Native Multi-Arch Rust Judge0 Runner (Linux / macOS / Windows WSL2 — arm64 & amd64)
+# Single container, zero Postgres/Redis/Ruby, persistent setns boxes, mold + PCH
+# ==============================================================================
+
+# ------------------------------------------------------------------------------
+# Stage 1: Build gator-judge0-rs release binary (native arch)
+# ------------------------------------------------------------------------------
+FROM rust:1-bookworm AS rust-builder
+
+WORKDIR /src
+COPY rust-runner/Cargo.toml ./
+# Cache dependencies separately from source edits.
+RUN mkdir -p src && echo "fn main() {}" > src/main.rs && \
+    cargo build --release && rm -rf src
+
+COPY rust-runner/src ./src
+RUN touch src/main.rs && cargo build --release && \
+    strip /src/target/release/gator-judge0-rs
+
+# ------------------------------------------------------------------------------
+# Stage 2: Lean Runtime & Native C/C++ Execution Environment
+# ------------------------------------------------------------------------------
+FROM ubuntu:24.04
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PORT=2358 \
+    LANG=C.UTF-8 \
+    LC_ALL=C.UTF-8 \
+    MALLOC_ARENA_MAX=2
+
+RUN arch="$(dpkg --print-architecture)" && \
+    case "$arch" in arm64|amd64) ;; *) \
+      echo "Unsupported architecture: $arch (supported: arm64, amd64)." >&2; exit 1 ;; \
+    esac
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    gcc \
+    g++ \
+    libc6-dev \
+    mold \
+    bash \
+    perl \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=rust-builder /src/target/release/gator-judge0-rs /usr/local/bin/gator-judge0-rs
+
+RUN mkdir -p /var/local/lib/isolate && \
+    chmod 0755 /usr/local/bin/gator-judge0-rs
+
+# Build shared explicit-instantiation STL library so common std::vector,
+# std::map, std::set, and std::sort templates link from a precompiled DSO
+# instead of being re-instantiated and re-assembled on every cold compile.
+RUN set -eux; \
+    printf '%s\n' \
+      '#include <iostream>' \
+      '#include <vector>' \
+      '#include <string>' \
+      '#include <sstream>' \
+      '#include <deque>' \
+      '#include <algorithm>' \
+      '#include <numeric>' \
+      '#include <map>' \
+      '#include <set>' \
+      'template class std::vector<int>;' \
+      'template class std::vector<long long>;' \
+      'template class std::vector<double>;' \
+      'template class std::vector<char>;' \
+      'template class std::vector<std::string>;' \
+      'template class std::deque<int>;' \
+      'template class std::deque<std::string>;' \
+      'template class std::basic_ostringstream<char>;' \
+      'template class std::basic_istringstream<char>;' \
+      'template class std::map<char, int>;' \
+      'template class std::map<int, int>;' \
+      'template class std::map<std::string, int>;' \
+      'template class std::set<int>;' \
+      'template class std::set<std::string>;' \
+      'template void std::sort<std::vector<std::string>::iterator>(std::vector<std::string>::iterator, std::vector<std::string>::iterator);' \
+      'template void std::sort<std::vector<int>::iterator>(std::vector<int>::iterator, std::vector<int>::iterator);' \
+      > /tmp/gator_stl_inst.cpp; \
+    /usr/bin/g++ -std=c++17 -O2 -fPIC -shared -fuse-ld=mold -Wl,--build-id=none /tmp/gator_stl_inst.cpp -o /usr/local/lib/libgator_stl.so; \
+    chmod 0755 /usr/local/lib/libgator_stl.so; \
+    echo "/usr/local/lib" > /etc/ld.so.conf.d/gator_stl.conf; \
+    ldconfig; \
+    rm -f /tmp/gator_stl_inst.cpp
+
+# Build and canary-verify fast-flag precompiled headers for gnu++17 (default)
+# and c++17 (Gator++), plus iostream.gch for c++20:
+# - Matching fast flags (-O0 -pipe -g0 -fno-ident -fno-stack-protector
+#   -fno-stack-clash-protection -fno-pie) cut compile + link overhead.
+# - stl_basic.hpp.gch / stl_full.hpp.gch include extern template declarations
+#   backed by libgator_stl.so, and are ONLY activated when student source
+#   explicitly #includes every header in that bundle.
+RUN set -eux; \
+    iostream=$(printf '#include <iostream>\n' | /usr/bin/g++ -x c++ -M - | tr ' ' '\n' | grep -m1 '/iostream$' || true); \
+    test -n "$iostream" || { echo "PCH: could not resolve <iostream>"; exit 1; }; \
+    FAST_CC="-O0 -pipe -g0 -fno-ident -fno-stack-protector -fno-stack-clash-protection -fno-pie -ftrack-macro-expansion=0 -fno-canonical-system-headers"; \
+    FAST_LD="-no-pie -fno-use-linker-plugin -fuse-ld=mold -Wl,--threads=1,--build-id=none,-z,norelro,--no-rosegment"; \
+    for spec in "gnu17:" "cpp17:-std=c++17" "cpp20:-std=c++20"; do \
+      tag="${spec%%:*}"; \
+      flag="${spec#*:}"; \
+      dir="/usr/local/pch/c++/${tag}"; \
+      mkdir -p "$dir"; \
+      /usr/bin/g++ $flag $FAST_CC -x c++-header "$iostream" -o "${dir}/iostream.gch"; \
+      printf '#include_next <iostream>\n' > "${dir}/iostream"; \
+      printf '#include <iostream>\n#include <iostream>\nint main() { try { throw 42; } catch (int x) { return x == 42 ? 0 : 1; } }\n' > /tmp/pch_canary.cpp; \
+      /usr/bin/g++ $flag $FAST_CC $FAST_LD -I"$dir" -H -o /tmp/pch_canary.bin /tmp/pch_canary.cpp 2>/tmp/pch_canary.err; \
+      grep -q "^! ${dir}/iostream.gch$" /tmp/pch_canary.err; \
+      /tmp/pch_canary.bin; \
+      if [ "$tag" != "cpp20" ]; then \
+        printf '%s\n' \
+          '#include <iostream>' \
+          '#include <vector>' \
+          '#include <string>' \
+          'extern template class std::vector<int>;' \
+          'extern template class std::vector<long long>;' \
+          'extern template class std::vector<double>;' \
+          'extern template class std::vector<char>;' \
+          'extern template class std::vector<std::string>;' \
+          > "${dir}/stl_basic.hpp"; \
+        /usr/bin/g++ $flag $FAST_CC -x c++-header "${dir}/stl_basic.hpp" -o "${dir}/stl_basic.hpp.gch"; \
+        printf '%s\n' \
+          '#include <iostream>' \
+          '#include <vector>' \
+          '#include <string>' \
+          '#include <algorithm>' \
+          '#include <numeric>' \
+          '#include <map>' \
+          'extern template class std::vector<int>;' \
+          'extern template class std::vector<long long>;' \
+          'extern template class std::vector<double>;' \
+          'extern template class std::vector<char>;' \
+          'extern template class std::vector<std::string>;' \
+          'extern template class std::map<char, int>;' \
+          'extern template class std::map<int, int>;' \
+          'extern template class std::map<std::string, int>;' \
+          'extern template void std::sort<std::vector<std::string>::iterator>(std::vector<std::string>::iterator, std::vector<std::string>::iterator);' \
+          'extern template void std::sort<std::vector<int>::iterator>(std::vector<int>::iterator, std::vector<int>::iterator);' \
+          > "${dir}/stl_full.hpp"; \
+        /usr/bin/g++ $flag $FAST_CC -x c++-header "${dir}/stl_full.hpp" -o "${dir}/stl_full.hpp.gch"; \
+        printf '%s\n' \
+          '#include <iostream>' \
+          '#include <vector>' \
+          '#include <string>' \
+          '#include <sstream>' \
+          '#include <algorithm>' \
+          '#include <deque>' \
+          'extern template class std::vector<int>;' \
+          'extern template class std::vector<long long>;' \
+          'extern template class std::vector<double>;' \
+          'extern template class std::vector<char>;' \
+          'extern template class std::vector<std::string>;' \
+          'extern template class std::deque<int>;' \
+          'extern template class std::deque<std::string>;' \
+          'extern template class std::basic_ostringstream<char>;' \
+          'extern template class std::basic_istringstream<char>;' \
+          'extern template void std::sort<std::vector<std::string>::iterator>(std::vector<std::string>::iterator, std::vector<std::string>::iterator);' \
+          'extern template void std::sort<std::vector<int>::iterator>(std::vector<int>::iterator, std::vector<int>::iterator);' \
+          > "${dir}/stl_gator.hpp"; \
+        /usr/bin/g++ $flag $FAST_CC -x c++-header "${dir}/stl_gator.hpp" -o "${dir}/stl_gator.hpp.gch"; \
+        printf '#include <iostream>\n#include <vector>\n#include <string>\nint main() { std::vector<std::string> v = {"a"}; return (int)v.size() - 1; }\n' > /tmp/pch_canary.cpp; \
+        /usr/bin/g++ $flag $FAST_CC $FAST_LD -include "${dir}/stl_basic.hpp" -H -o /tmp/pch_canary.bin /tmp/pch_canary.cpp -L/usr/local/lib -lgator_stl 2>/tmp/pch_canary.err; \
+        grep -q "^! ${dir}/stl_basic.hpp.gch$" /tmp/pch_canary.err; \
+        /tmp/pch_canary.bin; \
+        printf '#include <iostream>\n#include <vector>\n#include <string>\n#include <sstream>\n#include <algorithm>\n#include <deque>\nint main() { std::deque<std::string> d; d.push_back("a"); std::ostringstream os; os << d.front(); return os.str() == "a" ? 0 : 1; }\n' > /tmp/pch_canary.cpp; \
+        /usr/bin/g++ $flag $FAST_CC $FAST_LD -include "${dir}/stl_gator.hpp" -H -o /tmp/pch_canary.bin /tmp/pch_canary.cpp -L/usr/local/lib -lgator_stl 2>/tmp/pch_canary.err; \
+        grep -q "^! ${dir}/stl_gator.hpp.gch$" /tmp/pch_canary.err; \
+        /tmp/pch_canary.bin; \
+        printf '#include <iostream>\n#include <vector>\n#include <string>\n#include <algorithm>\n#include <numeric>\n#include <map>\nint main() { std::vector<std::string> v = {"b","a"}; std::sort(v.begin(), v.end()); std::map<char,int> m; m[v[0][0]]++; return (int)m.size() - 1; }\n' > /tmp/pch_canary.cpp; \
+        /usr/bin/g++ $flag $FAST_CC $FAST_LD -include "${dir}/stl_full.hpp" -H -o /tmp/pch_canary.bin /tmp/pch_canary.cpp -L/usr/local/lib -lgator_stl 2>/tmp/pch_canary.err; \
+        grep -q "^! ${dir}/stl_full.hpp.gch$" /tmp/pch_canary.err; \
+        /tmp/pch_canary.bin; \
+        cd "$dir" && sha256sum iostream.gch stl_basic.hpp.gch stl_gator.hpp.gch stl_full.hpp.gch > pch.sha256; \
+      else \
+        cd "$dir" && sha256sum iostream.gch > pch.sha256; \
+      fi; \
+      chmod 0644 "${dir}"/*; \
+      rm -f /tmp/pch_canary.cpp /tmp/pch_canary.bin /tmp/pch_canary.err; \
+    done
+
+EXPOSE 2358
+
+ENTRYPOINT ["/usr/local/bin/gator-judge0-rs"]

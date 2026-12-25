@@ -47,9 +47,11 @@ fn main() {
 
     rt.block_on(async move {
         let port: u16 = env_parse("PORT", 2358);
-        let pool_size: u32 = env_parse("ISOLATE_POOL_SIZE", ((cpus * 4).clamp(24, 64)) as u32);
+        let pool_size: u32 = env_parse("ISOLATE_POOL_SIZE", ((cpus * 2).clamp(16, 32)) as u32);
         let compile_concurrency: usize = env_parse("COMPILE_CONCURRENCY", (cpus + 2).clamp(4, 24));
         let run_concurrency: usize = env_parse("RUN_CONCURRENCY", (cpus * 4).clamp(24, 64));
+        let max_gcc_zygotes: usize = env_parse("MAX_GCC_ZYGOTES", 2);
+        let gcc_zygote_idle_secs: u64 = env_parse("GCC_ZYGOTE_IDLE_SECS", 300);
 
         let cache_dir = PathBuf::from(
             env::var("COMPILATION_CACHE_DIR")
@@ -89,9 +91,14 @@ fn main() {
         });
 
         let zygote = if use_zygote {
-            direct_cpp
-                .as_ref()
-                .and_then(|tc| GccZygotePool::new(Arc::clone(tc), pch_dir.clone()))
+            direct_cpp.as_ref().and_then(|tc| {
+                GccZygotePool::new(
+                    Arc::clone(tc),
+                    pch_dir.clone(),
+                    max_gcc_zygotes,
+                    gcc_zygote_idle_secs,
+                )
+            })
         } else {
             None
         };

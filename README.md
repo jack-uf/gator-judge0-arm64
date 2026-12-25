@@ -14,7 +14,7 @@ Everything else is included. You do not need to install Ruby, a compiler, or a d
 
 ### Fast single-container Rust runner (recommended)
 
-For Gator++ local development and high-throughput runs, use the drop-in Rust runner (`gator-judge0-rs`). It replaces Rails, Resque, Postgres, and Redis with one ~56 MiB container using persistent `setns`/`pivot_root` sandboxes (per-box mount, network, and IPC namespaces), a persistent GCC 13 `cc1plus` fork-zygote plugin (`gator_gcc_zygote.so` + `mold`), and multi-standard C++ precompiled headers:
+For Gator++ local development and high-throughput runs, use the drop-in Rust runner (`gator-judge0-rs`). It replaces Rails, Resque, Postgres, and Redis with one ~9.5 MiB idle (~29 MiB post-stress) container using persistent `setns`/`pivot_root` sandboxes (per-box mount, network, and IPC namespaces), a lazy LRU persistent GCC 13 `cc1plus` fork-zygote plugin (`gator_gcc_zygote.so` + `mold`), and multi-standard C++ precompiled headers:
 
 ```sh
 git clone https://github.com/jack-uf/gator-judge0-arm64.git

@@ -42,6 +42,7 @@
 int plugin_is_GPL_compatible;
 
 extern void target_reinit(void);
+extern "C" int malloc_trim(size_t);
 
 #ifndef SYS_close_range
 #define SYS_close_range 436
@@ -236,8 +237,9 @@ static void handle_zygote_fork(cpp_reader* /*pfile*/) {
     }
 
     // Pre-initialize GCC RTL backend ONCE before fork() so every child skips ~6-8ms
-    // of lazy initialize_rtl work.
+    // of lazy initialize_rtl work, then release unused init heap pages back to OS.
     target_reinit();
+    malloc_trim(0);
 
     // Signal readiness to gator-judge0-rs over REQ_SOCK_FD (FD 3).
     uint8_t ready = 1;

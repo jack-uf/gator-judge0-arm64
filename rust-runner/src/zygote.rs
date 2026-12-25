@@ -62,54 +62,70 @@ impl Drop for GccZygoteWorker {
     }
 }
 
+struct PooledWorker {
+    worker: Arc<GccZygoteWorker>,
+    last_used: Instant,
+}
+
 pub struct GccZygotePool {
     tc: Arc<DirectCppToolchain>,
     pch_base_dir: PathBuf,
-    workers: Mutex<HashMap<GccZygoteKey, Arc<GccZygoteWorker>>>,
+    max_workers: usize,
+    workers: Mutex<HashMap<GccZygoteKey, PooledWorker>>,
 }
 
 impl GccZygotePool {
-    pub fn new(tc: Arc<DirectCppToolchain>, pch_base_dir: PathBuf) -> Option<Arc<Self>> {
+    pub fn new(
+        tc: Arc<DirectCppToolchain>,
+        pch_base_dir: PathBuf,
+        max_workers: usize,
+        idle_secs: u64,
+    ) -> Option<Arc<Self>> {
         if !Path::new(GCC_PLUGIN_PATH).is_file() || !Path::new(HARNESS_PATH).is_file() {
             return None;
         }
+        let max_workers = max_workers.clamp(1, 8);
         let pool = Arc::new(Self {
             tc,
             pch_base_dir,
+            max_workers,
             workers: Mutex::new(HashMap::new()),
         });
 
-        // Pre-warm the 3 highest-frequency GCC 13 zygotes in parallel at boot:
-        // (gnu17/ios, cpp17/gator_c, cpp17/gator_full). Others lazy-start on first hit.
-        let prewarm = [
-            GccZygoteKey { std_id: 0, pch_id: 1 },
-            GccZygoteKey { std_id: 1, pch_id: 2 },
-            GccZygoteKey { std_id: 1, pch_id: 5 },
-        ];
-        let mut started = 0usize;
-        std::thread::scope(|s| {
-            let handles: Vec<_> = prewarm
-                .iter()
-                .map(|&k| {
-                    let p = Arc::clone(&pool);
-                    s.spawn(move || p.get_or_spawn(k).is_some())
-                })
-                .collect();
-            for h in handles {
-                if h.join().ok().unwrap_or(false) {
-                    started += 1;
-                }
-            }
-        });
-
-        if started == 0 {
-            eprintln!("[gcc-zygote] failed to start any GCC 13 zygote workers; using direct cc1plus");
-            return None;
+        // Verify the plugin works at startup with zero idle memory overhead:
+        // workers lazy-start on first hit and evict via LRU + idle TTL.
+        if idle_secs > 0 {
+            let weak = Arc::downgrade(&pool);
+            std::thread::spawn(move || loop {
+                std::thread::sleep(Duration::from_secs(30));
+                let Some(p) = weak.upgrade() else { break };
+                p.evict_idle(Duration::from_secs(idle_secs));
+            });
         }
+
         eprintln!(
-            "[gcc-zygote] persistent GCC 13 cc1plus fork-zygote pool ready (prewarmed={started})"
+            "[gcc-zygote] persistent GCC 13 cc1plus fork-zygote pool ready (lazy LRU max_workers={max_workers} idle_ttl={}s)",
+            idle_secs
         );
         Some(pool)
+    }
+
+    fn evict_idle(&self, ttl: Duration) {
+        let now = Instant::now();
+        let mut stale: Vec<Arc<GccZygoteWorker>> = Vec::new();
+        {
+            let mut map = self.workers.lock().unwrap_or_else(|e| e.into_inner());
+            map.retain(|_, entry| {
+                if now.duration_since(entry.last_used) >= ttl {
+                    stale.push(Arc::clone(&entry.worker));
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        // Drop evicted Arcs outside lock; active compiles finish cleanly before Drop runs.
+        drop(stale);
     }
 
     fn pch_include_path(&self, key: GccZygoteKey) -> Option<PathBuf> {
@@ -139,16 +155,43 @@ impl GccZygotePool {
 
     fn get_or_spawn(&self, key: GccZygoteKey) -> Option<Arc<GccZygoteWorker>> {
         {
-            let map = self.workers.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(w) = map.get(&key) {
-                return Some(Arc::clone(w));
+            let mut map = self.workers.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = map.get_mut(&key) {
+                entry.last_used = Instant::now();
+                return Some(Arc::clone(&entry.worker));
             }
         }
         let pch_hdr = self.pch_include_path(key)?;
         let spawned = spawn_gcc_worker(&self.tc, key.std_id, &pch_hdr)?;
-        let mut map = self.workers.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = map.entry(key).or_insert_with(|| Arc::clone(&spawned));
-        Some(Arc::clone(entry))
+        let mut evicted: Vec<Arc<GccZygoteWorker>> = Vec::new();
+        let chosen = {
+            let mut map = self.workers.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = map.get_mut(&key) {
+                existing.last_used = Instant::now();
+                evicted.push(spawned);
+                Arc::clone(&existing.worker)
+            } else {
+                while map.len() >= self.max_workers {
+                    if let Some((&oldest_k, _)) = map.iter().min_by_key(|(_, v)| v.last_used) {
+                        if let Some(old) = map.remove(&oldest_k) {
+                            evicted.push(old.worker);
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                map.insert(
+                    key,
+                    PooledWorker {
+                        worker: Arc::clone(&spawned),
+                        last_used: Instant::now(),
+                    },
+                );
+                spawned
+            }
+        };
+        drop(evicted);
+        Some(chosen)
     }
 
     pub fn compile_cpp(

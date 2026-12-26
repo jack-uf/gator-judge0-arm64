@@ -123,7 +123,6 @@ fn spawn_boxd(sb: &FastSandboxBox) -> Result<BoxdWorker, String> {
     let argv_ptrs = [c_bin.as_ptr(), ptr::null()];
     let env_ptrs = [ptr::null()];
     let uid = FIRST_UID + sb.id;
-    let cg_procs_fd = sb.cgroup.as_ref().map(|c| c.procs_fd).unwrap_or(-1);
     let seccomp_filter = if CompiledSeccompFilter::is_supported() {
         Some(CompiledSeccompFilter::cached(false))
     } else {
@@ -139,10 +138,7 @@ fn spawn_boxd(sb: &FastSandboxBox) -> Result<BoxdWorker, String> {
 
     if pid == 0 {
         unsafe {
-            if cg_procs_fd >= 0 {
-                let zero = b"0\n";
-                let _ = libc::write(cg_procs_fd, zero.as_ptr() as *const libc::c_void, zero.len());
-            }
+            sb.cgroup.join_or_exit();
 
             let lift = |fd: RawFd| -> RawFd {
                 if fd < 16 {
@@ -360,10 +356,6 @@ pub fn try_run_via_boxd(
         packet.push(0);
     }
 
-    if let Some(cg) = &sb.cgroup {
-        cg.configure_if_changed(limits.memory_limit_kb, limits.max_procs);
-    }
-
     let mut guard = sb.boxd.worker.lock().unwrap_or_else(|e| e.into_inner());
     if guard.is_none() {
         match spawn_boxd(sb) {
@@ -464,7 +456,7 @@ pub fn try_run_via_boxd(
         limits,
         max_output_bytes,
         wall_start,
-        sb.cgroup.as_ref(),
+        &sb.cgroup,
     ))
 }
 
@@ -479,7 +471,7 @@ fn collect_boxd_run(
     limits: &SandboxLimits,
     max_output_bytes: usize,
     wall_start: Instant,
-    cgroup: Option<&crate::cgroup::BoxCgroup>,
+    cgroup: &crate::cgroup::BoxCgroup,
 ) -> Result<SandboxResult, String> {
     if in_wr >= 0 {
         set_nonblocking(in_wr);
@@ -503,9 +495,7 @@ fn collect_boxd_run(
         let now = Instant::now();
         if now >= deadline {
             timed_out = true;
-            if let Some(cg) = cgroup {
-                cg.kill_all();
-            }
+            cgroup.kill_all();
             *worker_slot = None; // SIGKILL + reap boxd_pid
             break;
         }
@@ -688,27 +678,25 @@ fn collect_boxd_run(
         || reply.is_none()
         || matches!(reply, Some(r) if r.kind == 1 && r.code_or_sig == 9);
     if abnormal {
-        if let Some(cg) = cgroup {
-            cg.kill_all();
-            if cg.check_and_consume_oom() {
-                *worker_slot = None;
-                let mut max_rss_kb = reply.map(|r| r.max_rss_kb).unwrap_or(0);
-                let peak = cg.read_peak_kb();
-                if peak > max_rss_kb {
-                    max_rss_kb = peak;
-                }
-                return Ok(SandboxResult {
-                    stdout: out_buf,
-                    stderr: err_buf,
-                    exit_code: None,
-                    exit_signal: Some(9),
-                    cpu_secs: reply.map(|r| r.cpu_us as f64 / 1_000_000.0).unwrap_or(0.0),
-                    wall_secs,
-                    max_rss_kb,
-                    status_code: "SG",
-                    message: Some("Memory limit exceeded".to_string()),
-                });
+        cgroup.kill_all();
+        if cgroup.check_and_consume_oom() {
+            *worker_slot = None;
+            let mut max_rss_kb = reply.map(|r| r.max_rss_kb).unwrap_or(0);
+            let peak = cgroup.read_peak_kb();
+            if peak > max_rss_kb {
+                max_rss_kb = peak;
             }
+            return Ok(SandboxResult {
+                stdout: out_buf,
+                stderr: err_buf,
+                exit_code: None,
+                exit_signal: Some(9),
+                cpu_secs: reply.map(|r| r.cpu_us as f64 / 1_000_000.0).unwrap_or(0.0),
+                wall_secs,
+                max_rss_kb,
+                status_code: "SG",
+                message: Some("Memory limit exceeded".to_string()),
+            });
         }
     }
 

@@ -24,6 +24,8 @@ docker compose -f docker-compose.rust.yml up -d --build --wait
 
 Gator++ submits with `wait=true&wait_ms=500`. A terminal response includes the result. If the wait budget expires, HTTP 202 returns the token while the same job continues. Poll `GET /submissions/{token}` until the status ID exceeds 2. The wait budget is capped at 60 seconds and does not change execution limits. A runner restart clears its in-memory jobs.
 
+The Rust service requires writable cgroup v2 memory and process controllers, swap controls, cgroup.kill and a working seccomp filter. Startup fails if the host cannot provide them. Check the container logs and the Docker Linux VM configuration before retrying. The API rejects network-enabled jobs with HTTP 422. Keep the privileged container bound to loopback and dedicated to judging. These checks do not certify the host for public multi-tenant use.
+
 Completed results are evicted oldest-first at 1,024 records or 64 MiB of combined output buffers in the supplied Compose configuration. `MAX_STORED_SUBMISSIONS` and `MAX_RESULT_MB` control these limits. They apply to retained stdout, stderr, compiler diagnostics and messages. Active jobs remain pollable and have a separate queue limit. The compiler cache, running jobs and process overhead also use memory. A runner restart clears the in-memory results.
 
 The image builds the Rust binary with `cargo build --locked` using `rust-runner/Cargo.lock`. Commit dependency updates together with the lockfile. Run `python3 checks/check_submission.py` after startup to check bounded waiting, compiler diagnostics, source fidelity and time limits.

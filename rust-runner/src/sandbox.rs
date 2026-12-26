@@ -38,7 +38,7 @@ pub struct FastSandboxBox {
     pub mntns_fd: RawFd,
     pub netns_fd: RawFd,
     pub ipcns_fd: RawFd,
-    pub cgroup: Option<BoxCgroup>,
+    pub cgroup: BoxCgroup,
     pub boxd: Arc<BoxdSlot>,
 }
 
@@ -195,7 +195,7 @@ impl FastBoxPool {
             "[fast_sandbox] pre-mounted {} persistent setns pivot_root boxes (per-box net/ipc/mnt + pidfd + seccomp={} + cgroup={} + boxd={})",
             pool_size,
             seccomp_ok,
-            cgroup_mgr.enabled,
+            true,
             boxd_ok
         );
         Ok(Arc::new(Self {
@@ -507,7 +507,8 @@ fn prepare_fast_box(id: u32, cgroup_mgr: &CgroupManager) -> Result<FastSandboxBo
     let mntns_fd = create_pivoted_mntns(&rootdir)?;
     let netns_fd = create_empty_netns()?;
     let ipcns_fd = create_isolated_ipcns()?;
-    let cgroup = cgroup_mgr.prepare_box(id);
+    let cgroup = cgroup_mgr.prepare_box(id)
+        .map_err(|e| format!("cannot initialize resource controls for box {id}: {e}"))?;
 
     Ok(FastSandboxBox {
         id,
@@ -759,6 +760,9 @@ pub fn run_command_sandboxed(
         return Err("empty argv".to_string());
     }
 
+    sb.cgroup.configure_if_changed(limits.memory_limit_kb, limits.max_procs)
+        .map_err(|e| format!("cannot set sandbox memory or process limit: {e}"))?;
+
     // Fast path: lazy persistent PID-1 per-box helper with pre-installed seccomp-bpf
     // (0 us per-run BPF JIT, 0 us setns/CLONE_NEWPID/uid-drop, zero FORK_EXEC_LOCK).
     if let Some(res) = try_run_via_boxd(sb, argv, env, stdin_bytes, limits, max_output_bytes) {
@@ -788,12 +792,6 @@ pub fn run_command_sandboxed(
         None
     };
 
-    let cg_procs_fd = if let Some(cg) = &sb.cgroup {
-        cg.configure_if_changed(limits.memory_limit_kb, limits.max_procs);
-        cg.procs_fd
-    } else {
-        -1
-    };
 
     let (in_rd, in_wr) = if stdin_bytes.is_empty() {
         (-1, -1)
@@ -827,10 +825,7 @@ pub fn run_command_sandboxed(
         unsafe {
             // Join this box's cgroup v2 BEFORE entering namespaces or closing FDs
             // so PID 1, PID 2, and all descendants are strictly bounded by memory.max + pids.max.
-            if cg_procs_fd >= 0 {
-                let zero = b"0\n";
-                let _ = libc::write(cg_procs_fd, zero.as_ptr() as *const libc::c_void, zero.len());
-            }
+            sb.cgroup.join_or_exit();
             enter_namespaces_and_setup_fds(
                 sb.mntns_fd,
                 net_fd,
@@ -928,7 +923,7 @@ pub fn run_command_sandboxed(
         limits,
         max_output_bytes,
         wall_start,
-        sb.cgroup.as_ref(),
+        &sb.cgroup,
     )
 }
 
@@ -946,6 +941,8 @@ pub fn compile_cpp_direct_sandboxed(
     let c_box = CString::new("/box").unwrap();
     let uid = FIRST_UID + sb.id;
 
+    sb.cgroup.configure_if_changed(limits.memory_limit_kb, limits.max_procs)
+        .map_err(|e| format!("cannot set compiler memory or process limit: {e}"))?;
     let mut cc1_args: Vec<CString> = vec![
         tc.cc1plus.clone(),
         CString::new("-quiet").unwrap(),
@@ -1051,6 +1048,7 @@ pub fn compile_cpp_direct_sandboxed(
 
     if child_pid == 0 {
         unsafe {
+            sb.cgroup.join_or_exit();
             enter_namespaces_and_setup_fds(
                 sb.mntns_fd,
                 sb.netns_fd,
@@ -1181,7 +1179,7 @@ pub fn compile_cpp_direct_sandboxed(
         limits,
         max_output_bytes,
         wall_start,
-        None,
+        &sb.cgroup,
     )
 }
 
@@ -1202,7 +1200,7 @@ fn collect_direct_child(
     limits: &SandboxLimits,
     max_output_bytes: usize,
     wall_start: Instant,
-    cgroup: Option<&BoxCgroup>,
+    cgroup: &BoxCgroup,
 ) -> Result<SandboxResult, String> {
     let pidfd = unsafe { libc::syscall(SYS_PIDFD_OPEN, child_pid, 0u32) as RawFd };
 
@@ -1225,10 +1223,8 @@ fn collect_direct_child(
     let mut timed_out = false;
     let mut tmp = [0u8; 8192];
 
-    let kill_box = |cg: Option<&BoxCgroup>| {
-        if let Some(c) = cg {
-            c.kill_all();
-        }
+    let kill_box = |cg: &BoxCgroup| {
+        cg.kill_all();
         unsafe { libc::kill(child_pid, libc::SIGKILL) };
     };
 
@@ -1473,25 +1469,23 @@ fn collect_direct_child(
         || (meta_len == 2 && meta[0] == 1 && meta[1] == 9)
         || libc::WIFSIGNALED(wstatus);
     if abnormal {
-        if let Some(cg) = cgroup {
-            cg.kill_all();
-            if cg.check_and_consume_oom() {
-                let peak = cg.read_peak_kb();
-                if peak > max_rss_kb {
-                    max_rss_kb = peak;
-                }
-                return Ok(SandboxResult {
-                    stdout: out_buf,
-                    stderr: err_buf,
-                    exit_code: None,
-                    exit_signal: Some(9),
-                    cpu_secs,
-                    wall_secs,
-                    max_rss_kb,
-                    status_code: "SG",
-                    message: Some("Memory limit exceeded".to_string()),
-                });
+        cgroup.kill_all();
+        if cgroup.check_and_consume_oom() {
+            let peak = cgroup.read_peak_kb();
+            if peak > max_rss_kb {
+                max_rss_kb = peak;
             }
+            return Ok(SandboxResult {
+                stdout: out_buf,
+                stderr: err_buf,
+                exit_code: None,
+                exit_signal: Some(9),
+                cpu_secs,
+                wall_secs,
+                max_rss_kb,
+                status_code: "SG",
+                message: Some("Memory limit exceeded".to_string()),
+            });
         }
     }
 

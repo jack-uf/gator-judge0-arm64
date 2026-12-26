@@ -6,6 +6,7 @@ import io
 import json
 import sys
 import time
+import urllib.error
 import urllib.request
 import zipfile
 
@@ -69,6 +70,16 @@ def main():
     parser.add_argument("--base-url", default="http://127.0.0.1:2358")
     args = parser.parse_args()
     base_url = args.base_url.rstrip("/")
+    try:
+        request(base_url, "/submissions", {
+            "language_id": 54, "source_code": "int main(){return 0;}", "enable_network": True,
+        })
+    except urllib.error.HTTPError as error:
+        if error.code != 422 or "enable_network" not in json.load(error):
+            raise
+        print("PASS: Network opt-in rejected before execution")
+    else:
+        raise RuntimeError("Network opt-in should have been rejected")
     check(base_url, "Bounded wait preserves job", "#include <unistd.h>\nint main(){usleep(150000);}", 3, bounded=True)
     check(base_url, "C++ with stdin", '#include <iostream>\nint main(){int x; std::cin >> x; std::cout << x * 2 << "\\n";}', 3, "42\n", stdin="21\n")
     check(base_url, "Extra header file", '#include <iostream>\n#include "answer.h"\nint main(){std::cout << answer() << "\\n";}', 3, "42\n", files={"answer.h": "inline int answer(){return 42;}\n"})

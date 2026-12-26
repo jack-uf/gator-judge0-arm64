@@ -28,87 +28,41 @@ struct BoxCgroupState {
 #[derive(Debug, Clone)]
 pub struct BoxCgroup {
     pub dir: PathBuf,
-    pub procs_fd: RawFd,
+    procs_fd: RawFd,
     state: Arc<BoxCgroupState>,
 }
 
-#[derive(Debug, Default)]
-pub struct CgroupManager {
-    pub enabled: bool,
-}
+pub struct CgroupManager;
 
 impl CgroupManager {
-    pub fn init() -> Self {
-        let controllers_path = Path::new(CGROUP_ROOT).join("cgroup.controllers");
-        let Ok(controllers) = fs::read_to_string(&controllers_path) else {
-            eprintln!("[cgroup] cgroup v2 not mounted; using RLIMIT-only isolation");
-            return Self { enabled: false };
-        };
-        if !controllers.split_whitespace().any(|c| c == "memory")
-            || !controllers.split_whitespace().any(|c| c == "pids")
-        {
-            eprintln!(
-                "[cgroup] memory/pids controllers unavailable ({}); using RLIMIT-only isolation",
-                controllers.trim()
-            );
-            return Self { enabled: false };
+    pub fn init() -> std::io::Result<Self> {
+        fs::create_dir_all(SERVER_CGROUP)?;
+        let procs = fs::read_to_string(Path::new(CGROUP_ROOT).join("cgroup.procs"))?;
+        let server_procs = Path::new(SERVER_CGROUP).join("cgroup.procs");
+        for pid in procs.lines().filter(|line| !line.is_empty()) {
+            fs::write(&server_procs, pid)?;
         }
-
-        if fs::create_dir_all(SERVER_CGROUP).is_err() {
-            eprintln!("[cgroup] cannot create {SERVER_CGROUP}; using RLIMIT-only isolation");
-            return Self { enabled: false };
-        }
-        if let Ok(procs) = fs::read_to_string(Path::new(CGROUP_ROOT).join("cgroup.procs")) {
-            let server_procs = Path::new(SERVER_CGROUP).join("cgroup.procs");
-            for line in procs.lines() {
-                let pid = line.trim();
-                if !pid.is_empty() {
-                    let _ = fs::write(&server_procs, pid);
-                }
-            }
-        }
-
-        if let Err(e) = fs::write(
-            Path::new(CGROUP_ROOT).join("cgroup.subtree_control"),
-            "+memory +pids",
-        ) {
-            eprintln!("[cgroup] failed to enable root subtree_control: {e}; using RLIMIT-only isolation");
-            return Self { enabled: false };
-        }
-
-        if fs::create_dir_all(BOXES_CGROUP).is_err() {
-            return Self { enabled: false };
-        }
-        if let Err(e) = fs::write(
-            Path::new(BOXES_CGROUP).join("cgroup.subtree_control"),
-            "+memory +pids",
-        ) {
-            eprintln!("[cgroup] failed to enable boxes subtree_control: {e}; using RLIMIT-only isolation");
-            return Self { enabled: false };
-        }
-
-        eprintln!("[cgroup] cgroup v2 per-box memory.max + pids.max + oom.group + cgroup.kill enabled");
-        Self { enabled: true }
+        fs::write(Path::new(CGROUP_ROOT).join("cgroup.subtree_control"), "+memory +pids")?;
+        fs::create_dir_all(BOXES_CGROUP)?;
+        fs::write(Path::new(BOXES_CGROUP).join("cgroup.subtree_control"), "+memory +pids")?;
+        Ok(Self)
     }
 
-    pub fn prepare_box(&self, id: u32) -> Option<BoxCgroup> {
-        if !self.enabled {
-            return None;
-        }
+    pub fn prepare_box(&self, id: u32) -> std::io::Result<BoxCgroup> {
         let dir = PathBuf::from(BOXES_CGROUP).join(format!("box_{id}"));
-        let _ = fs::create_dir_all(&dir);
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join("memory.swap.max"), "0")?;
+        fs::write(dir.join("memory.oom.group"), "1")?;
+        // Check controller access before accepting any work.
+        fs::write(dir.join("memory.max"), "max")?;
+        fs::write(dir.join("pids.max"), "max")?;
+        fs::metadata(dir.join("cgroup.kill"))?;
         let procs_path = dir.join("cgroup.procs");
-        let c_path = CString::new(procs_path.as_os_str().as_bytes()).ok()?;
+        let c_path = CString::new(procs_path.as_os_str().as_bytes())?;
         let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC) };
         if fd < 0 {
-            return None;
+            return Err(std::io::Error::last_os_error());
         }
-        let _ = fs::write(dir.join("memory.max"), "max");
-        let _ = fs::write(dir.join("memory.swap.max"), "0");
-        // Atomic whole-box kill on OOM so multi-process submissions never leave orphans.
-        let _ = fs::write(dir.join("memory.oom.group"), "1");
-        let _ = fs::write(dir.join("pids.max"), "max");
-
         let cg = BoxCgroup {
             dir,
             procs_fd: fd,
@@ -120,28 +74,35 @@ impl CgroupManager {
         };
         let initial_oom = cg.read_oom_kills();
         cg.state.last_oom_kills.store(initial_oom, Ordering::Relaxed);
-        Some(cg)
+        Ok(cg)
     }
 }
 
 impl BoxCgroup {
+    /// Called in the forked child before closing inherited descriptors.
+    /// Only async-signal-safe operations are permitted here.
+    pub unsafe fn join_or_exit(&self) {
+        let zero = b"0\n";
+        if libc::write(self.procs_fd, zero.as_ptr().cast(), zero.len()) != zero.len() as isize {
+            libc::_exit(125);
+        }
+    }
+
     /// Update `memory.max` and `pids.max` ONLY when changed from the box's previous run.
-    pub fn configure_if_changed(&self, memory_limit_kb: u64, max_procs: u32) {
-        if self.state.last_mem_kb.swap(memory_limit_kb, Ordering::Relaxed) != memory_limit_kb {
-            if memory_limit_kb > 0 {
-                let bytes = memory_limit_kb.saturating_mul(1024);
-                let _ = fs::write(self.dir.join("memory.max"), bytes.to_string());
-            } else {
-                let _ = fs::write(self.dir.join("memory.max"), "max");
-            }
+    pub fn configure_if_changed(&self, memory_limit_kb: u64, max_procs: u32) -> std::io::Result<()> {
+        // Each box is leased exclusively. Cache only successful kernel writes.
+        if self.state.last_mem_kb.load(Ordering::Relaxed) != memory_limit_kb {
+            let bytes = memory_limit_kb.saturating_mul(1024);
+            let limit = if bytes == 0 { "max".into() } else { bytes.to_string() };
+            fs::write(self.dir.join("memory.max"), limit)?;
+            self.state.last_mem_kb.store(memory_limit_kb, Ordering::Relaxed);
         }
-        if self.state.last_procs.swap(max_procs, Ordering::Relaxed) != max_procs {
-            if max_procs > 0 {
-                let _ = fs::write(self.dir.join("pids.max"), (max_procs + 2).to_string());
-            } else {
-                let _ = fs::write(self.dir.join("pids.max"), "max");
-            }
+        if self.state.last_procs.load(Ordering::Relaxed) != max_procs {
+            let limit = if max_procs == 0 { "max".into() } else { max_procs.saturating_add(2).to_string() };
+            fs::write(self.dir.join("pids.max"), limit)?;
+            self.state.last_procs.store(max_procs, Ordering::Relaxed);
         }
+        Ok(())
     }
 
     pub fn kill_all(&self) {

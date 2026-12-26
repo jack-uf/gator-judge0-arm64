@@ -78,7 +78,9 @@ fn main() {
 
         // Initialize cgroup v2 hierarchy BEFORE spawning worker threads/boxes so
         // PID 1 vacates the root cgroup and `+memory +pids` can be delegated cleanly.
-        let cgroup_mgr = CgroupManager::init();
+        let cgroup_mgr = CgroupManager::init()
+            .expect("writable cgroup v2 memory and pids controllers required for judging");
+        assert!(seccomp::CompiledSeccompFilter::is_supported(), "seccomp filtering required for judging");
 
         // Run PCH verification, direct toolchain probe, and pre-mounted box setup in parallel.
         let (pch, direct_cpp, box_pool) = std::thread::scope(|s| {

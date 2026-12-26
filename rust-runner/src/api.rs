@@ -207,6 +207,9 @@ fn build_job(
     req: CreateSubmissionRequest,
     base64_encoded: bool,
 ) -> Result<SubmissionJob, Value> {
+    if req.enable_network == Some(true) {
+        return Err(json!({ "enable_network": ["network access is disabled for submissions"] }));
+    }
     let Some(lang_id) = req.language_id else {
         return Err(json!({ "language_id": ["can't be blank"] }));
     };
@@ -319,7 +322,7 @@ fn build_job(
             .unwrap_or(false),
         max_file_size,
         redirect_stderr_to_stdout: req.redirect_stderr_to_stdout.unwrap_or(false),
-        enable_network: req.enable_network.unwrap_or(false),
+        enable_network: false,
         tests,
     })
 }

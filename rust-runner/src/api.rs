@@ -152,6 +152,7 @@ impl AppState {
 #[derive(Debug, Deserialize)]
 pub struct SubmissionQuery {
     pub wait: Option<String>,
+    pub wait_ms: Option<u64>,
     pub base64_encoded: Option<String>,
     pub fields: Option<String>,
 }
@@ -380,7 +381,18 @@ pub async fn create_submission(
             let _ = tx.send(rec);
         });
 
-        let rec = match rx.await {
+        // The detached job owns the queue slot. A client can stop waiting
+        // without cancelling execution or submitting the program again.
+        let received = if let Some(ms) = query.wait_ms {
+            let budget = std::time::Duration::from_millis(ms.min(60_000));
+            match tokio::time::timeout(budget, rx).await {
+                Ok(result) => result,
+                Err(_) => return (StatusCode::ACCEPTED, Json(json!({ "token": token }))).into_response(),
+            }
+        } else {
+            rx.await
+        };
+        let rec = match received {
             Ok(r) => r,
             Err(_) => {
                 return (

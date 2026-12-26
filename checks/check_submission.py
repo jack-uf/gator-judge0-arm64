@@ -23,7 +23,7 @@ def request(base_url, path, payload=None):
         return json.load(response)
 
 
-def check(base_url, name, source, status, output=None, files=None, stdin=""):
+def check(base_url, name, source, status, output=None, files=None, stdin="", bounded=False):
     payload = {
         "language_id": 54,
         "source_code": encode(source),
@@ -40,7 +40,11 @@ def check(base_url, name, source, status, output=None, files=None, stdin=""):
             for filename, contents in files.items():
                 bundle.writestr(filename, contents)
         payload["additional_files"] = base64.b64encode(archive.getvalue()).decode()
-    token = request(base_url, "/submissions?base64_encoded=true&wait=false", payload)["token"]
+    query = "wait=true&wait_ms=1" if bounded else "wait=false"
+    reply = request(base_url, "/submissions?base64_encoded=true&" + query, payload)
+    if bounded and "status" in reply:
+        raise RuntimeError("Slow submission held the wait request until completion")
+    token = reply["token"]
     deadline = time.monotonic() + 60
     while True:
         result = request(base_url, f"/submissions/{token}?base64_encoded=true")
@@ -65,6 +69,7 @@ def main():
     parser.add_argument("--base-url", default="http://127.0.0.1:2358")
     args = parser.parse_args()
     base_url = args.base_url.rstrip("/")
+    check(base_url, "Bounded wait preserves job", "#include <unistd.h>\nint main(){usleep(150000);}", 3, bounded=True)
     check(base_url, "C++ with stdin", '#include <iostream>\nint main(){int x; std::cin >> x; std::cout << x * 2 << "\\n";}', 3, "42\n", stdin="21\n")
     check(base_url, "Extra header file", '#include <iostream>\n#include "answer.h"\nint main(){std::cout << answer() << "\\n";}', 3, "42\n", files={"answer.h": "inline int answer(){return 42;}\n"})
     # Macro stringification makes spaces observable in both source and headers.

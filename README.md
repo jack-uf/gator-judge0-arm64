@@ -24,6 +24,10 @@ docker compose -f docker-compose.rust.yml up -d --build --wait
 
 Gator++ submits with `wait=true&wait_ms=500`. A terminal response includes the result. If the wait budget expires, HTTP 202 returns the token while the same job continues. Poll `GET /submissions/{token}` until the status ID exceeds 2. The wait budget is capped at 60 seconds and does not change execution limits. A runner restart clears its in-memory jobs.
 
+Completed results are evicted oldest-first at 1,024 records or 64 MiB of combined output buffers in the supplied Compose configuration. `MAX_STORED_SUBMISSIONS` and `MAX_RESULT_MB` control these limits. They apply to retained stdout, stderr, compiler diagnostics and messages. Active jobs remain pollable and have a separate queue limit. The compiler cache, running jobs and process overhead also use memory. A runner restart clears the in-memory results.
+
+The image builds the Rust binary with `cargo build --locked` using `rust-runner/Cargo.lock`. Commit dependency updates together with the lockfile. Run `python3 checks/check_submission.py` after startup to check bounded waiting, compiler diagnostics, source fidelity and time limits.
+
 At startup the runner initializes one C++17 compiler worker with the grid runtime headers. The grid precompiled header is eligible only when the leading includes already request all seven headers (iostream, vector, string, limits, cstdio, cstdlib and cstring). The image builds this header for strict C++17 and verifies its checksum at startup. This trades some startup time and idle memory for a faster first submission. The worker counts toward the pool limit and expires after the configured idle period (300 seconds by default).
 
 The compilation cache shares binaries and compiler diagnostics for exact source and additional-file archive bytes with matching compiler settings. Changes to whitespace, comments, or identifiers trigger a fresh compile. C++ macros can turn source spelling into output, and compiler diagnostics depend on the original layout. Run `python3 checks/check_submission.py` against the running service to check both source and header spelling.

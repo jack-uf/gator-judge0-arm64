@@ -19,6 +19,7 @@ services:
       MAX_CACHE_MB: "64"
       ISOLATE_POOL_SIZE: "20"
       MAX_QUEUE_SIZE: "500"
+      MAX_RESULT_MB: "64"
       MAX_STORED_SUBMISSIONS: "1024"
       USE_MOLD: "1"
       USE_GCC_ZYGOTE: "1"

@@ -143,6 +143,7 @@ fn main() {
 
         let api_config = ApiConfig {
             max_queue_size: env_parse("MAX_QUEUE_SIZE", 500),
+            max_result_bytes: env_parse::<usize>("MAX_RESULT_MB", 64).saturating_mul(1024 * 1024),
             max_stored_submissions: env_parse("MAX_STORED_SUBMISSIONS", 256),
             max_batch_size: env_parse("MAX_SUBMISSION_BATCH_SIZE", 20),
             authn_header: env::var("AUTHN_HEADER")

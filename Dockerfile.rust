@@ -9,13 +9,13 @@
 FROM rust:1-bookworm AS rust-builder
 
 WORKDIR /src
-COPY rust-runner/Cargo.toml ./
+COPY rust-runner/Cargo.toml rust-runner/Cargo.lock ./
 # Cache dependencies separately from source edits.
 RUN mkdir -p src && echo "fn main() {}" > src/main.rs && \
-    cargo build --release && rm -rf src
+    cargo build --locked --release && rm -rf src
 
 COPY rust-runner/src ./src
-RUN touch src/main.rs && cargo build --release && \
+RUN touch src/main.rs && cargo build --locked --release && \
     strip /src/target/release/gator-judge0-rs
 
 # ------------------------------------------------------------------------------

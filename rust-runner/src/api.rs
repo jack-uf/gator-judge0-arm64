@@ -11,11 +11,11 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
-use tokio::sync::Notify;
 
 #[derive(Debug, Clone)]
 pub struct ApiConfig {
     pub max_queue_size: usize,
+    pub max_result_bytes: usize,
     pub max_stored_submissions: usize,
     pub max_batch_size: usize,
     pub authn_header: String,
@@ -37,15 +37,36 @@ pub struct ApiConfig {
     pub max_number_of_runs: u32,
 }
 
-struct StoredEntry {
-    record: SubmissionRecord,
-    done: Arc<Notify>,
+#[derive(Default)]
+struct StoreState {
+    map: HashMap<String, SubmissionRecord>,
+    completed: VecDeque<String>,
+    result_bytes: usize,
+    in_flight: usize,
 }
 
-struct StoreState {
-    map: HashMap<String, StoredEntry>,
-    order: VecDeque<String>,
-    in_flight: usize,
+fn output_bytes(rec: &SubmissionRecord) -> usize {
+    [&rec.stdout, &rec.stderr, &rec.compile_output, &rec.message]
+        .into_iter()
+        .flatten()
+        .map(Vec::capacity)
+        .sum()
+}
+
+impl StoreState {
+    // Only completion enqueues a token. A long-running job cannot obstruct
+    // eviction of later results, and pending work remains available to poll.
+    fn complete(&mut self, rec: SubmissionRecord, max_records: usize, max_bytes: usize) {
+        self.result_bytes += output_bytes(&rec);
+        self.completed.push_back(rec.token.clone());
+        self.map.insert(rec.token.clone(), rec);
+        while self.completed.len() > max_records || self.result_bytes > max_bytes {
+            let Some(oldest) = self.completed.pop_front() else { break };
+            if let Some(evicted) = self.map.remove(&oldest) {
+                self.result_bytes -= output_bytes(&evicted);
+            }
+        }
+    }
 }
 
 pub struct AppState {
@@ -59,11 +80,7 @@ impl AppState {
         Arc::new(Self {
             runner,
             config,
-            store: Mutex::new(StoreState {
-                map: HashMap::new(),
-                order: VecDeque::new(),
-                in_flight: 0,
-            }),
+            store: Mutex::new(StoreState::default()),
         })
     }
 
@@ -81,71 +98,51 @@ impl AppState {
         st.in_flight = st.in_flight.saturating_sub(1);
     }
 
-    fn insert_pending(&self, rec: SubmissionRecord) -> Arc<Notify> {
-        let mut st = self.store.lock().unwrap();
-        let token = rec.token.clone();
-        let notify = Arc::new(Notify::new());
-        st.map.insert(
-            token.clone(),
-            StoredEntry {
-                record: rec,
-                done: Arc::clone(&notify),
-            },
-        );
-        st.order.push_back(token);
-        self.evict_locked(&mut st);
-        notify
+    fn insert_pending(&self, rec: SubmissionRecord) {
+        self.store.lock().unwrap().map.insert(rec.token.clone(), rec);
     }
 
     fn complete(&self, rec: SubmissionRecord) {
-        let notify = {
-            let mut st = self.store.lock().unwrap();
-            let token = rec.token.clone();
-            let n = if let Some(entry) = st.map.get_mut(&token) {
-                entry.record = rec;
-                Some(Arc::clone(&entry.done))
-            } else {
-                st.map.insert(
-                    token.clone(),
-                    StoredEntry {
-                        record: rec,
-                        done: Arc::new(Notify::new()),
-                    },
-                );
-                st.order.push_back(token);
-                None
-            };
-            self.evict_locked(&mut st);
-            n
-        };
-        if let Some(n) = notify {
-            n.notify_waiters();
-        }
+        self.store.lock().unwrap().complete(
+            rec,
+            self.config.max_stored_submissions,
+            self.config.max_result_bytes,
+        );
     }
 
     fn get_record(&self, token: &str) -> Option<SubmissionRecord> {
-        let st = self.store.lock().unwrap();
-        st.map.get(token).map(|e| e.record.clone())
+        self.store.lock().unwrap().map.get(token).cloned()
     }
+}
 
-    fn evict_locked(&self, st: &mut StoreState) {
-        while st.map.len() > self.config.max_stored_submissions {
-            let Some(oldest) = st.order.pop_front() else {
-                break;
-            };
-            let is_terminal = st
-                .map
-                .get(&oldest)
-                .map(|e| e.record.status.id() > 2)
-                .unwrap_or(true);
-            if is_terminal {
-                st.map.remove(&oldest);
-            } else {
-                // Keep active submissions in store; push back and stop scanning.
-                st.order.push_back(oldest);
-                break;
-            }
-        }
+#[cfg(test)]
+mod store_tests {
+    use super::*;
+
+    #[test]
+    fn keeps_pending_work_and_bounds_completed_output() {
+        let mut store = StoreState::default();
+        let pending = SubmissionRecord::pending("active".into(), find_language(54).unwrap(), 0);
+        store.map.insert(pending.token.clone(), pending.clone());
+        let result = |name: &str| {
+            let mut rec = pending.clone();
+            rec.token = name.into();
+            rec.status = Status::Accepted;
+            rec.stdout = Some(vec![0; 4]);
+            rec.stderr = Some(vec![0; 2]);
+            rec.compile_output = Some(vec![0; 1]);
+            rec.message = Some(vec![0; 1]);
+            rec
+        };
+        store.complete(result("one"), 10, 12);
+        store.complete(result("two"), 10, 12);
+        assert_eq!(store.result_bytes, 8);
+        assert!(!store.map.contains_key("one"));
+        store.complete(result("three"), 1, 64);
+        assert!(!store.map.contains_key("two"));
+        assert!(store.map.contains_key("three"));
+        assert!(store.map.contains_key("active"));
+        assert_eq!(store.map.len(), 2);
     }
 }
 

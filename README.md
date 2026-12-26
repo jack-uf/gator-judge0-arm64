@@ -14,13 +14,17 @@ Everything else is included. You do not need to install Ruby, a compiler, or a d
 
 ### Fast single-container Rust runner (recommended)
 
-For Gator++ local development and high-throughput runs, use the drop-in Rust runner (`gator-judge0-rs`). It replaces Rails, Resque, Postgres, and Redis with one ~9.8 MiB idle (~32.8 MiB post-stress) container using persistent `setns`/`pivot_root` sandboxes (per-box mount, network, and IPC namespaces, lazy PID-1 `gator-boxd` helpers with pre-installed multi-arch `seccomp-bpf` syscall allowlisting, and per-box cgroup v2 `memory.max`/`pids.max`/`cgroup.kill`), a single-fork lazy LRU persistent GCC 13 `cc1plus` fork-zygote plugin (`gator_gcc_zygote.so` + `vfork(as)` + `mold --no-fork -s`), and multi-standard C++ precompiled headers:
+For Gator++ local development and high-throughput runs, use the drop-in Rust runner (`gator-judge0-rs`). It replaces Rails, Resque, Postgres, and Redis with one container using persistent `setns`/`pivot_root` sandboxes (per-box mount, network, and IPC namespaces, lazy PID-1 `gator-boxd` helpers with pre-installed multi-arch `seccomp-bpf` syscall allowlisting, and per-box cgroup v2 `memory.max`/`pids.max`/`cgroup.kill`), a single-fork LRU persistent GCC 13 `cc1plus` fork-zygote plugin (`gator_gcc_zygote.so` + `vfork(as)` + `mold --no-fork -s`), and multi-standard C++ precompiled headers:
 
 ```sh
 git clone https://github.com/jack-uf/gator-judge0-arm64.git
 cd gator-judge0-arm64
 docker compose -f docker-compose.rust.yml up -d --build --wait
 ```
+
+At startup the runner initializes the C++17 compiler with the basic STL headers used by grid puzzles. This trades some startup time and idle memory for a faster first submission. The worker counts toward the pool limit and expires after the configured idle period (300 seconds by default).
+
+The compilation cache shares binaries and compiler diagnostics for exact source and additional-file archive bytes with matching compiler settings. Changes to whitespace, comments, or identifiers trigger a fresh compile. C++ macros can turn source spelling into output, and compiler diagnostics depend on the original layout. Run `python3 checks/check_submission.py` against the running service to check both source and header spelling.
 
 On Windows, clone inside the WSL 2 Linux filesystem (for example `~/gator-judge0-arm64`) rather than `/mnt/c/...` so Docker mounts stay fast.
 

@@ -92,8 +92,11 @@ impl GccZygotePool {
             workers: Mutex::new(HashMap::new()),
         });
 
-        // Verify the plugin works at startup with zero idle memory overhead:
-        // workers lazy-start on first hit and evict via LRU + idle TTL.
+        // Start the grid puzzles' C++17 compiler before advertising readiness.
+        // It shares the normal worker budget and idle eviction policy.
+        pool.get_or_spawn(GccZygoteKey { std_id: 1, pch_id: 3 })
+            .expect("failed to start C++17 stl_basic worker, rebuild the judge image");
+
         if idle_secs > 0 {
             let weak = Arc::downgrade(&pool);
             std::thread::spawn(move || loop {
@@ -104,7 +107,7 @@ impl GccZygotePool {
         }
 
         eprintln!(
-            "[gcc-zygote] persistent GCC 13 cc1plus fork-zygote pool ready (lazy LRU max_workers={max_workers} idle_ttl={}s)",
+            "[gcc-zygote] persistent GCC 13 cc1plus fork-zygote pool ready (LRU max_workers={max_workers} idle_ttl={}s)",
             idle_secs
         );
         Some(pool)

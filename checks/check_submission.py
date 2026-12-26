@@ -67,6 +67,15 @@ def main():
     base_url = args.base_url.rstrip("/")
     check(base_url, "C++ with stdin", '#include <iostream>\nint main(){int x; std::cin >> x; std::cout << x * 2 << "\\n";}', 3, "42\n", stdin="21\n")
     check(base_url, "Extra header file", '#include <iostream>\n#include "answer.h"\nint main(){std::cout << answer() << "\\n";}', 3, "42\n", files={"answer.h": "inline int answer(){return 42;}\n"})
+    # Macro stringification makes spaces observable in both source and headers.
+    for expression in ("1 + 2", "1+2"):
+        definition = f"#define SHOW(x) #x\nconst char* value = SHOW({expression});\n"
+        main_source = "int main(){std::puts(value);}"
+        check(base_url, f"Source spelling {expression}",
+              "#include <cstdio>\n" + definition + main_source, 3, expression + "\n")
+        check(base_url, f"Header spelling {expression}",
+              '#include <cstdio>\n#include "value.h"\n' + main_source,
+              3, expression + "\n", files={"value.h": definition})
     check(base_url, "Compiler diagnostics", "int main(){invalid syntax;}", 6)
     check(base_url, "Time limit", "int main(){for(;;){}}", 5)
 

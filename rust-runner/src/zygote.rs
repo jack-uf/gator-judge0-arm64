@@ -94,8 +94,8 @@ impl GccZygotePool {
 
         // Start the grid puzzles' C++17 compiler before advertising readiness.
         // It shares the normal worker budget and idle eviction policy.
-        pool.get_or_spawn(GccZygoteKey { std_id: 1, pch_id: 3 })
-            .expect("failed to start C++17 stl_basic worker, rebuild the judge image");
+        pool.get_or_spawn(GccZygoteKey { std_id: 1, pch_id: crate::cache::GRID_PCH_ID })
+            .expect("failed to start C++17 grid worker, rebuild the judge image");
 
         if idle_secs > 0 {
             let weak = Arc::downgrade(&pool);
@@ -145,6 +145,7 @@ impl GccZygotePool {
             4 => "stl_gator.hpp",
             5 => "gator_full.hpp",
             6 => "stl_full.hpp",
+            crate::cache::GRID_PCH_ID => "grid.hpp",
             _ => return None,
         };
         let hdr = self.pch_base_dir.join(std_dir).join(fname);

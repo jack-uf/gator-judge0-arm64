@@ -234,6 +234,12 @@ RUN set -eux; \
         grep -q "^! ${dir}/stl_full.hpp.gch$" /tmp/pch_canary.err; \
         /tmp/pch_canary.bin; \
         cd "$dir" && sha256sum iostream.gch gator_ios.hpp.gch gator_c.hpp.gch stl_basic.hpp.gch stl_gator.hpp.gch gator_full.hpp.gch stl_full.hpp.gch > pch.sha256; \
+        if [ "$tag" = cpp17 ]; then \
+          cp stl_basic.hpp grid.hpp; \
+          printf '%s\n' '#include <limits>' '#include <cstdio>' '#include <cstdlib>' '#include <cstring>' >> grid.hpp; \
+          /usr/bin/g++ $flag $FAST_CC -x c++-header grid.hpp -o grid.hpp.gch; \
+          sha256sum grid.hpp.gch >> pch.sha256; \
+        fi; \
       else \
         cd "$dir" && sha256sum iostream.gch gator_ios.hpp.gch > pch.sha256; \
       fi; \

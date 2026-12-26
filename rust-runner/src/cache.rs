@@ -141,6 +141,8 @@ impl PchSet {
     }
 }
 
+pub const GRID_PCH_ID: u8 = 7;
+
 /// Select `(std_id, pch_id, use_gator_stl)` for the persistent GCC 13 `cc1plus` fork-zygote.
 /// Only returns `Some(...)` when `opts` contains purely standard `-O0` / `-std=*` flags
 /// and every header in the chosen PCH bundle is explicitly `#include`d in `source_code`.
@@ -178,6 +180,9 @@ pub fn select_gcc_zygote_plan(opts: &[String], source_code: &[u8]) -> Option<(u8
     }
     if has_all(&["iostream", "vector", "string", "sstream", "algorithm", "deque"]) {
         return Some((std_id, 4, true)); // stl_gator.hpp.gch
+    }
+    if std_id == 1 && has_all(&["iostream", "vector", "string", "limits", "cstdio", "cstdlib", "cstring"]) {
+        return Some((std_id, GRID_PCH_ID, true));
     }
     if has_all(&["iostream", "vector", "string"]) {
         return Some((std_id, 3, true)); // stl_basic.hpp.gch
